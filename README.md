@@ -39,17 +39,21 @@ Cross-platform desktop Hotel GST Billing & Booking Voucher application built wit
 
 ## Running on macOS / Linux / Windows (from source)
 
+Quick setup & launch on macOS / Linux (creates `.venv`, installs libraries, verifies imports, and launches the app):
+
+```bash
+./install_and_run.sh                # Setup & launch GUI
+./install_and_run.sh --install-only # Install & verify libraries without launching GUI
+./install_and_run.sh --test         # Install dev tools and run pytest
+```
+
+Or manually:
+
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 python main.py
-```
-
-On macOS if dependencies are already installed in `python3`:
-
-```bash
-python3 main.py
 ```
 
 ## Keyboard Shortcuts

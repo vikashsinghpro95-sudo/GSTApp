@@ -82,7 +82,7 @@ def test_bill_editor_calculations_autofill_and_duplicate(tmp_path: Path) -> None
     bed_amt_spin.setValue(500.0)
     assert bed_qty_spin.value() == 1
 
-    assert ed.grand_total_lbl.text() == "Rs. 7,875.00"
+    assert ed.grand_total_lbl.text() == "₹ 7,875.00"
     assert ed.amount_words_lbl.text() == "Rupees Seven Thousand Eight Hundred Seventy Five Only"
 
     # Add a payment and check balance updates
@@ -91,12 +91,12 @@ def test_bill_editor_calculations_autofill_and_duplicate(tmp_path: Path) -> None
     amt_spin = ed.payment_table.cellWidget(0, 2)
     assert isinstance(amt_spin, QtWidgets.QDoubleSpinBox)
     amt_spin.setValue(2875.0)
-    assert ed.balance_due_lbl.text() == "Rs. 5,000.00"
+    assert ed.balance_due_lbl.text() == "₹ 5,000.00"
 
     # Toggle GST off and verify totals recalculate immediately
     ed.gst_enabled_chk.setChecked(False)
-    assert ed.grand_total_lbl.text() == "Rs. 7,500.00"
-    assert ed.balance_due_lbl.text() == "Rs. 4,625.00"
+    assert ed.grand_total_lbl.text() == "₹ 7,500.00"
+    assert ed.balance_due_lbl.text() == "₹ 4,625.00"
     ed.gst_enabled_chk.setChecked(True)
 
     # Save bill
@@ -108,8 +108,8 @@ def test_bill_editor_calculations_autofill_and_duplicate(tmp_path: Path) -> None
     win.open_new_bill()
     win.open_edit_bill(saved_id)
     assert ed.current_bill_id() == saved_id
-    assert ed.grand_total_lbl.text() == "Rs. 7,875.00"
-    assert ed.balance_due_lbl.text() == "Rs. 5,000.00"
+    assert ed.grand_total_lbl.text() == "₹ 7,875.00"
+    assert ed.balance_due_lbl.text() == "₹ 5,000.00"
 
     # Duplicate bill into new draft with cleared payments and next invoice no
     win.open_duplicate_bill(saved_id)
@@ -118,7 +118,7 @@ def test_bill_editor_calculations_autofill_and_duplicate(tmp_path: Path) -> None
     assert ed.guest_name_edit.text() == "Suresh Patel"
     assert ed.payment_table.rowCount() == 0
     assert not ed.no_payment_lbl.isHidden()
-    assert ed.balance_due_lbl.text() == "Rs. 7,875.00"
+    assert ed.balance_due_lbl.text() == "₹ 7,875.00"
 
     # Verify Bills List and Dashboard populated cleanly
     win._switch_page(win.PAGE_BILLS_LIST)

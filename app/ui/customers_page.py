@@ -192,7 +192,7 @@ class CustomersPage(QtWidgets.QWidget):
             bills_item = QtWidgets.QTableWidgetItem(str(c.get("bill_count", 0)))
             bills_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
 
-            total_item = QtWidgets.QTableWidgetItem(f"Rs. {format_inr(float(c.get('total_billed', 0.0)))}")
+            total_item = QtWidgets.QTableWidgetItem(f"₹ {format_inr(float(c.get('total_billed', 0.0)))}")
             total_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
 
             self.table.setItem(idx, 0, name_item)

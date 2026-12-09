@@ -1,27 +1,34 @@
-"""ReportLab 2-page BOOKING VOUCHER PDF generator."""
+"""ReportLab 2+ page BOOKING VOUCHER PDF generator with Noto Sans Unicode, Classic/Modern layouts, UPI QR, and Qt Indic fallback."""
 
 from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
+import re
 from typing import Any
+from urllib.parse import urlencode
 from xml.sax.saxutils import escape
 
 from PIL import Image as PILImage
+import qrcode
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
     Image,
-    Paragraph,
+    KeepTogether,
     PageBreak,
+    Paragraph,
     SimpleDocTemplate,
     Spacer,
     Table,
     TableStyle,
 )
 
+from app.paths import get_resource_path
 from app.utils import (
     amount_in_words_indian,
     calculate_bill_totals,
@@ -36,10 +43,59 @@ NAVY = colors.HexColor("#1E3A5F")
 SLATE_DARK = colors.HexColor("#1E293B")
 SLATE_MUTED = colors.HexColor("#475569")
 BORDER_COLOR = colors.HexColor("#CBD5E1")
-BORDER_STRONG = colors.HexColor("#64748B")
+BORDER_STRONG = colors.HexColor("#475569")
 HEADER_BG = colors.HexColor("#F1F5F9")
 HIGHLIGHT_BG = colors.HexColor("#E2E8F0")
 ALT_ROW_BG = colors.HexColor("#F8FAFC")
+
+_FONTS_INITIALIZED = False
+_FONT_REGULAR = "Helvetica"
+_FONT_BOLD = "Helvetica-Bold"
+_FONT_ITALIC = "Helvetica-Oblique"
+_QT_FONTS_LOADED = False
+
+_INDIC_RE = re.compile(r"[\u0900-\u0D7F]")
+_INLINE_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+
+
+def ensure_pdf_fonts() -> tuple[str, str]:
+    """Register bundled Noto Sans TTF fonts in ReportLab via get_resource_path."""
+    global _FONTS_INITIALIZED, _FONT_REGULAR, _FONT_BOLD, _FONT_ITALIC
+    if _FONTS_INITIALIZED:
+        return (_FONT_REGULAR, _FONT_BOLD)
+
+    reg_path = get_resource_path("assets/fonts/NotoSans-Regular.ttf")
+    bold_path = get_resource_path("assets/fonts/NotoSans-Bold.ttf")
+    if reg_path.exists() and bold_path.exists():
+        pdfmetrics.registerFont(TTFont("NotoSans", str(reg_path)))
+        pdfmetrics.registerFont(TTFont("NotoSans-Bold", str(bold_path)))
+        pdfmetrics.registerFontFamily(
+            "NotoSans",
+            normal="NotoSans",
+            bold="NotoSans-Bold",
+            italic="NotoSans",
+            boldItalic="NotoSans-Bold",
+        )
+        _FONT_REGULAR = "NotoSans"
+        _FONT_BOLD = "NotoSans-Bold"
+        _FONT_ITALIC = "NotoSans"
+
+    # Register optional Indic fonts so raw fallback works even without Qt
+    for fname, ttf_rel in (
+        ("NotoSansDevanagari", "assets/fonts/NotoSansDevanagari-Regular.ttf"),
+        ("NotoSansDevanagari-Bold", "assets/fonts/NotoSansDevanagari-Bold.ttf"),
+        ("NotoSansGujarati", "assets/fonts/NotoSansGujarati-Regular.ttf"),
+        ("NotoSansGujarati-Bold", "assets/fonts/NotoSansGujarati-Bold.ttf"),
+    ):
+        p = get_resource_path(ttf_rel)
+        if p.exists():
+            try:
+                pdfmetrics.registerFont(TTFont(fname, str(p)))
+            except Exception:
+                pass
+
+    _FONTS_INITIALIZED = True
+    return (_FONT_REGULAR, _FONT_BOLD)
 
 
 def _esc(value: Any) -> str:
@@ -52,11 +108,127 @@ def _fmt_days(val: float) -> str:
     return f"{val:.1f}"
 
 
-def _build_logo_flowable(logo_data: bytes | None, max_w: float = 82.0, max_h: float = 52.0) -> Image | None:
-    if not logo_data:
+def _has_complex_indic(text: str) -> bool:
+    return bool(_INDIC_RE.search(text or ""))
+
+
+def _render_indic_flowable(
+    text: str,
+    max_width_pt: float,
+    font_size_pt: float = 8.5,
+    bold: bool = False,
+    align: int = TA_LEFT,
+) -> Any | None:
+    """Shape Hindi/Gujarati/Indic text via Qt HarfBuzz engine into a crisp 300-DPI PNG Image."""
+    if not text or not _has_complex_indic(text):
         return None
     try:
-        bio = BytesIO(logo_data)
+        from PySide6 import QtCore, QtGui
+
+        if QtGui.QGuiApplication.instance() is None:
+            return None
+
+        global _QT_FONTS_LOADED
+        if not _QT_FONTS_LOADED:
+            for rel in (
+                "assets/fonts/NotoSans-Regular.ttf",
+                "assets/fonts/NotoSans-Bold.ttf",
+                "assets/fonts/NotoSansDevanagari-Regular.ttf",
+                "assets/fonts/NotoSansDevanagari-Bold.ttf",
+                "assets/fonts/NotoSansGujarati-Regular.ttf",
+                "assets/fonts/NotoSansGujarati-Bold.ttf",
+            ):
+                fp = get_resource_path(rel)
+                if fp.exists():
+                    QtGui.QFontDatabase.addApplicationFont(str(fp))
+            _QT_FONTS_LOADED = True
+
+        scale = 4.0  # ~288 DPI
+        font = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.GeneralFont)
+        if re.search(r"[\u0900-\u097F]", text):
+            font.setFamily("Noto Sans Devanagari")
+        elif re.search(r"[\u0A80-\u0AFF]", text):
+            font.setFamily("Noto Sans Gujarati")
+        font.setPointSizeF(font_size_pt * scale)
+        font.setBold(bold)
+
+        metrics = QtGui.QFontMetricsF(font)
+        max_px = max(40.0, max_width_pt * scale)
+        flags = QtCore.Qt.TextFlag.TextWordWrap
+        if align == TA_CENTER:
+            flags |= QtCore.Qt.AlignmentFlag.AlignHCenter
+        elif align == TA_RIGHT:
+            flags |= QtCore.Qt.AlignmentFlag.AlignRight
+        else:
+            flags |= QtCore.Qt.AlignmentFlag.AlignLeft
+
+        bound = metrics.boundingRect(
+            QtCore.QRectF(0, 0, max_px, 2000),
+            int(flags),
+            text,
+        )
+        img_w = max(8, int(min(max_px, bound.width() + 8)))
+        img_h = max(12, int(bound.height() + 8))
+
+        qimg = QtGui.QImage(img_w, img_h, QtGui.QImage.Format.Format_ARGB32)
+        qimg.fill(QtCore.Qt.GlobalColor.transparent)
+        painter = QtGui.QPainter(qimg)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.TextAntialiasing, True)
+        painter.setPen(QtGui.QColor("#1E293B"))
+        painter.setFont(font)
+        painter.drawText(QtCore.QRectF(0, 0, img_w, img_h), int(flags), text)
+        painter.end()
+
+        buf = QtCore.QBuffer()
+        buf.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)
+        qimg.save(buf, "PNG")
+        bio = BytesIO(bytes(buf.data()))
+        buf.close()
+
+        pt_w = img_w / scale
+        pt_h = img_h / scale
+        if pt_w > max_width_pt:
+            ratio = max_width_pt / pt_w
+            pt_w *= ratio
+            pt_h *= ratio
+        h_align = "LEFT"
+        if align == TA_CENTER:
+            h_align = "CENTER"
+        elif align == TA_RIGHT:
+            h_align = "RIGHT"
+        return Image(bio, width=pt_w, height=pt_h, hAlign=h_align)
+    except Exception:
+        return None
+
+
+def _text_flowable(
+    text: str,
+    style: ParagraphStyle,
+    max_width_pt: float,
+    bold: bool = False,
+) -> Any:
+    """Return a Qt-shaped image flowable for Indic scripts or a normal ReportLab Paragraph."""
+    txt = str(text or "")
+    if _has_complex_indic(txt):
+        img = _render_indic_flowable(
+            txt,
+            max_width_pt=max_width_pt,
+            font_size_pt=style.fontSize,
+            bold=bold,
+            align=style.alignment,
+        )
+        if img is not None:
+            return img
+    if bold and not txt.startswith("<b>"):
+        return Paragraph(f"<b>{_esc(txt)}</b>", style)
+    return Paragraph(_esc(txt), style)
+
+
+def _image_from_bytes(img_bytes: bytes | None, max_w: float, max_h: float) -> Image | None:
+    if not img_bytes:
+        return None
+    try:
+        bio = BytesIO(img_bytes)
         with PILImage.open(bio) as im:
             im = im.convert("RGBA")
             w, h = im.size
@@ -66,71 +238,156 @@ def _build_logo_flowable(logo_data: bytes | None, max_w: float = 82.0, max_h: fl
             im.save(out, format="PNG")
             out.seek(0)
         scale = min(max_w / w, max_h / h)
-        draw_w = w * scale
-        draw_h = h * scale
-        return Image(out, width=draw_w, height=draw_h)
+        return Image(out, width=w * scale, height=h * scale)
     except Exception:
         return None
 
 
-def _draw_page_footer(canvas, doc, hotel_name: str, invoice_no: str) -> None:
+def build_upi_uri(upi_id: str, payee_name: str, amount: float) -> str:
+    """Build an NPCI-compatible UPI payment URI."""
+    params = {
+        "pa": upi_id.strip(),
+        "pn": (payee_name or "Hotel").strip(),
+        "am": f"{max(0.0, float(amount)):.2f}",
+        "cu": "INR",
+    }
+    return f"upi://pay?{urlencode(params)}"
+
+
+def _build_upi_qr_image(upi_id: str, payee_name: str, amount: float, size_pt: float = 72.0) -> Image | None:
+    if not upi_id.strip() or amount <= 0.009:
+        return None
+    try:
+        uri = build_upi_uri(upi_id, payee_name, amount)
+        qr = qrcode.QRCode(
+            version=None,
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=6,
+            border=2,
+        )
+        qr.add_data(uri)
+        qr.make(fit=True)
+        pil_img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+        bio = BytesIO()
+        pil_img.save(bio, format="PNG")
+        bio.seek(0)
+        return Image(bio, width=size_pt, height=size_pt)
+    except Exception:
+        return None
+
+
+def _draw_page_footer(canvas, doc, hotel_name: str, invoice_no: str, footer_note: str) -> None:
+    reg_font, _ = ensure_pdf_fonts()
     canvas.saveState()
     page_w, _ = A4
     canvas.setStrokeColor(BORDER_COLOR)
     canvas.setLineWidth(0.5)
-    canvas.line(20, 26, page_w - 20, 26)
-    canvas.setFont("Helvetica", 7.5)
+    canvas.line(16, 26, page_w - 16, 26)
+    canvas.setFont(reg_font, 7.5)
     canvas.setFillColor(SLATE_MUTED)
-    canvas.drawString(22, 15, f"{hotel_name or 'Hotel Booking Voucher'}  |  Invoice: {invoice_no}")
-    canvas.drawRightString(page_w - 22, 15, f"Page {doc.page}")
+    left_txt = f"{hotel_name or 'Hotel Booking Voucher'}  |  Invoice: {invoice_no}"
+    if footer_note:
+        left_txt += f"  |  {footer_note.splitlines()[0][:60]}"
+    canvas.drawString(18, 14, left_txt)
+    canvas.drawRightString(page_w - 18, 14, f"Page {doc.page}")
     canvas.restoreState()
 
 
-def generate_booking_voucher_pdf(
-    bill: dict[str, Any],
-    settings: dict[str, Any],
-    output_path: Path | str,
-) -> Path:
-    """Generate a 2-page BOOKING VOUCHER PDF (Page 1: Bill, Page 2: Terms & Policy)."""
-    dest = Path(output_path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
+def _inline_markup(text: str) -> str:
+    """Escape XML safely and convert **bold** into <b>bold</b>."""
+    escaped = escape(text)
+    return _INLINE_BOLD_RE.sub(r"<b>\1</b>", escaped)
 
-    usable_width = A4[0] - 40.0  # 20pt left/right margins (~555.27 pt)
 
-    doc = SimpleDocTemplate(
-        str(dest),
-        pagesize=A4,
-        leftMargin=20,
-        rightMargin=20,
-        topMargin=18,
-        bottomMargin=34,
-        title=f"Booking Voucher - {bill.get('invoice_no', '')}",
-        author=settings.get("hotel_name", "HotelBilling"),
-    )
+def build_terms_flowables(
+    raw_terms: str,
+    styles: dict[str, ParagraphStyle],
+    usable_width: float,
+) -> list[Any]:
+    """Parse Terms & Policy markup into Paragraphs that flow cleanly across pages."""
+    text = (raw_terms or "").strip()
+    if not text:
+        return [Paragraph("No terms and policy configured.", styles["terms_body"])]
 
+    flowables: list[Any] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            flowables.append(Spacer(1, 5))
+            continue
+
+        if _has_complex_indic(line):
+            img = _render_indic_flowable(line, usable_width - 12, font_size_pt=9.0)
+            if img is not None:
+                flowables.append(img)
+                flowables.append(Spacer(1, 3))
+                continue
+
+        # Bold heading line: ends with ':' or wrapped entirely in **...**
+        is_wrapped_bold = line.startswith("**") and line.endswith("**") and len(line) > 4
+        if is_wrapped_bold:
+            heading_txt = escape(line[2:-2].strip())
+            flowables.append(Paragraph(f"<b>{heading_txt}</b>", styles["terms_heading"]))
+            continue
+
+        if line.endswith(":") and not line.startswith(("-", "•")):
+            flowables.append(Paragraph(f"<b>{_inline_markup(line)}</b>", styles["terms_heading"]))
+            continue
+
+        if line.startswith(("- ", "• ")):
+            item_txt = line[2:].strip()
+            flowables.append(
+                Paragraph(_inline_markup(item_txt), styles["terms_bullet"], bulletText="•")
+            )
+            continue
+
+        flowables.append(Paragraph(_inline_markup(line), styles["terms_body"]))
+
+    return flowables
+
+
+def _build_styles(reg_font: str, bold_font: str) -> dict[str, ParagraphStyle]:
     base = getSampleStyleSheet()
-    styles = {
+    return {
         "hotel_name": ParagraphStyle(
             "hotel_name",
             parent=base["Normal"],
-            fontName="Helvetica-Bold",
-            fontSize=14,
+            fontName=bold_font,
+            fontSize=13.5,
             leading=16,
+            textColor=NAVY,
+        ),
+        "hotel_name_center": ParagraphStyle(
+            "hotel_name_center",
+            parent=base["Normal"],
+            fontName=bold_font,
+            fontSize=13.5,
+            leading=16,
+            alignment=TA_CENTER,
             textColor=NAVY,
         ),
         "hotel_meta": ParagraphStyle(
             "hotel_meta",
             parent=base["Normal"],
-            fontName="Helvetica",
+            fontName=reg_font,
             fontSize=8,
             leading=10.5,
+            textColor=SLATE_DARK,
+        ),
+        "hotel_meta_center": ParagraphStyle(
+            "hotel_meta_center",
+            parent=base["Normal"],
+            fontName=reg_font,
+            fontSize=7.8,
+            leading=10.2,
+            alignment=TA_CENTER,
             textColor=SLATE_DARK,
         ),
         "voucher_title": ParagraphStyle(
             "voucher_title",
             parent=base["Normal"],
-            fontName="Helvetica-Bold",
-            fontSize=11,
+            fontName=bold_font,
+            fontSize=10.5,
             leading=13,
             alignment=TA_CENTER,
             textColor=colors.white,
@@ -138,154 +395,389 @@ def generate_booking_voucher_pdf(
         "voucher_sub": ParagraphStyle(
             "voucher_sub",
             parent=base["Normal"],
-            fontName="Helvetica-Bold",
+            fontName=bold_font,
             fontSize=7.5,
-            leading=10,
+            leading=9.5,
             alignment=TA_CENTER,
             textColor=SLATE_DARK,
         ),
         "box_head": ParagraphStyle(
             "box_head",
             parent=base["Normal"],
-            fontName="Helvetica-Bold",
-            fontSize=8.5,
-            leading=11,
+            fontName=bold_font,
+            fontSize=8.2,
+            leading=10.5,
             textColor=NAVY,
         ),
         "label": ParagraphStyle(
             "label",
             parent=base["Normal"],
-            fontName="Helvetica-Bold",
-            fontSize=8,
-            leading=10.5,
+            fontName=bold_font,
+            fontSize=7.8,
+            leading=10,
             textColor=SLATE_MUTED,
         ),
         "value": ParagraphStyle(
             "value",
             parent=base["Normal"],
-            fontName="Helvetica",
-            fontSize=8,
-            leading=10.5,
+            fontName=reg_font,
+            fontSize=7.8,
+            leading=10,
             textColor=SLATE_DARK,
         ),
         "value_bold": ParagraphStyle(
             "value_bold",
             parent=base["Normal"],
-            fontName="Helvetica-Bold",
-            fontSize=8.5,
-            leading=11,
+            fontName=bold_font,
+            fontSize=8,
+            leading=10.5,
             textColor=SLATE_DARK,
         ),
         "th_center": ParagraphStyle(
             "th_center",
             parent=base["Normal"],
-            fontName="Helvetica-Bold",
-            fontSize=7,
-            leading=8.5,
+            fontName=bold_font,
+            fontSize=6.7,
+            leading=8,
             alignment=TA_CENTER,
             textColor=SLATE_DARK,
         ),
         "th_right": ParagraphStyle(
             "th_right",
             parent=base["Normal"],
-            fontName="Helvetica-Bold",
-            fontSize=7,
-            leading=8.5,
+            fontName=bold_font,
+            fontSize=6.7,
+            leading=8,
             alignment=TA_RIGHT,
             textColor=SLATE_DARK,
         ),
         "th_left": ParagraphStyle(
             "th_left",
             parent=base["Normal"],
-            fontName="Helvetica-Bold",
-            fontSize=7,
-            leading=8.5,
+            fontName=bold_font,
+            fontSize=6.7,
+            leading=8,
             alignment=TA_LEFT,
             textColor=SLATE_DARK,
         ),
         "td_left": ParagraphStyle(
             "td_left",
             parent=base["Normal"],
-            fontName="Helvetica",
-            fontSize=7.5,
-            leading=9.5,
+            fontName=reg_font,
+            fontSize=7.2,
+            leading=9,
             alignment=TA_LEFT,
             textColor=SLATE_DARK,
         ),
         "td_center": ParagraphStyle(
             "td_center",
             parent=base["Normal"],
-            fontName="Helvetica",
-            fontSize=7,
-            leading=9,
+            fontName=reg_font,
+            fontSize=6.8,
+            leading=8.5,
             alignment=TA_CENTER,
             textColor=SLATE_DARK,
         ),
         "td_right": ParagraphStyle(
             "td_right",
             parent=base["Normal"],
-            fontName="Helvetica",
-            fontSize=7,
-            leading=9,
+            fontName=reg_font,
+            fontSize=6.9,
+            leading=8.8,
             alignment=TA_RIGHT,
             textColor=SLATE_DARK,
         ),
         "td_right_bold": ParagraphStyle(
             "td_right_bold",
             parent=base["Normal"],
-            fontName="Helvetica-Bold",
-            fontSize=7.5,
-            leading=9.5,
+            fontName=bold_font,
+            fontSize=7.2,
+            leading=9,
             alignment=TA_RIGHT,
             textColor=SLATE_DARK,
         ),
         "words": ParagraphStyle(
             "words",
             parent=base["Normal"],
-            fontName="Helvetica-Bold",
-            fontSize=8.5,
-            leading=11,
+            fontName=bold_font,
+            fontSize=8.2,
+            leading=10.5,
             textColor=SLATE_DARK,
         ),
         "muted_center": ParagraphStyle(
             "muted_center",
             parent=base["Normal"],
-            fontName="Helvetica-Oblique",
-            fontSize=8.5,
-            leading=11,
+            fontName=reg_font,
+            fontSize=8,
+            leading=10.5,
             alignment=TA_CENTER,
             textColor=SLATE_MUTED,
         ),
         "sig_top": ParagraphStyle(
             "sig_top",
             parent=base["Normal"],
-            fontName="Helvetica",
+            fontName=reg_font,
             fontSize=7.5,
             leading=9.5,
-            alignment=TA_RIGHT,
+            alignment=TA_CENTER,
             textColor=SLATE_MUTED,
         ),
         "sig_label": ParagraphStyle(
             "sig_label",
             parent=base["Normal"],
-            fontName="Helvetica-Bold",
+            fontName=bold_font,
             fontSize=8,
             leading=10,
             alignment=TA_CENTER,
             textColor=SLATE_DARK,
         ),
+        "eoe": ParagraphStyle(
+            "eoe",
+            parent=base["Normal"],
+            fontName=bold_font,
+            fontSize=7.5,
+            leading=9.5,
+            alignment=TA_RIGHT,
+            textColor=SLATE_MUTED,
+        ),
+        "terms_heading": ParagraphStyle(
+            "terms_heading",
+            parent=base["Normal"],
+            fontName=bold_font,
+            fontSize=9.5,
+            leading=13,
+            spaceBefore=6,
+            spaceAfter=2,
+            textColor=NAVY,
+        ),
         "terms_body": ParagraphStyle(
             "terms_body",
             parent=base["Normal"],
-            fontName="Helvetica",
-            fontSize=9,
-            leading=14,
+            fontName=reg_font,
+            fontSize=8.8,
+            leading=13,
+            spaceAfter=2,
+            textColor=SLATE_DARK,
+        ),
+        "terms_bullet": ParagraphStyle(
+            "terms_bullet",
+            parent=base["Normal"],
+            fontName=reg_font,
+            fontSize=8.8,
+            leading=13,
+            leftIndent=14,
+            bulletIndent=4,
+            spaceAfter=2,
             textColor=SLATE_DARK,
         ),
     }
 
-    story: list[Any] = []
 
+def _compute_lines_and_totals(bill: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, float], bool, float, float]:
+    gst_enabled = bool(bill.get("gst_enabled", True))
+    cgst_rate_bill = float(bill.get("cgst_rate", 2.5))
+    sgst_rate_bill = float(bill.get("sgst_rate", 2.5))
+
+    raw_lines = bill.get("room_lines", []) or []
+    computed_lines: list[dict[str, Any]] = []
+    for line in raw_lines:
+        l_cgst_rate = float(line.get("cgst_rate", cgst_rate_bill))
+        l_sgst_rate = float(line.get("sgst_rate", sgst_rate_bill))
+        calc = calculate_room_line(
+            days=float(line.get("days", 1)),
+            rate=float(line.get("rate", 0.0)),
+            extra_bed_amount=float(line.get("extra_bed_amount", 0.0)),
+            gst_enabled=gst_enabled,
+            cgst_rate=l_cgst_rate,
+            sgst_rate=l_sgst_rate,
+        )
+        computed_lines.append(
+            {
+                **line,
+                "cgst_rate": l_cgst_rate,
+                "sgst_rate": l_sgst_rate,
+                **calc,
+            }
+        )
+
+    payments = bill.get("payments", []) or []
+    totals = calculate_bill_totals(computed_lines, payments)
+    return (computed_lines, totals, gst_enabled, cgst_rate_bill, sgst_rate_bill)
+
+
+def _build_signature_block(
+    hotel_name: str,
+    settings: dict[str, Any],
+    styles: dict[str, ParagraphStyle],
+    usable_width: float,
+    classic_labels: bool,
+) -> Table:
+    half_w = usable_width / 2.0
+    sig_img = _image_from_bytes(settings.get("signature_data"), max_w=110.0, max_h=34.0)
+
+    if classic_labels:
+        left_label = "Guest Signature"
+        right_label = "Manager Signature"
+    else:
+        left_label = "Guest Signature"
+        right_label = "Manager / Authorized Signatory"
+
+    sig_top_right: Any = (
+        sig_img
+        if sig_img is not None
+        else Paragraph(f"For {_esc(hotel_name)}", styles["sig_top"])
+    )
+
+    sig_table = Table(
+        [
+            [Paragraph("", styles["sig_top"]), sig_top_right],
+            [Paragraph(left_label, styles["sig_label"]), Paragraph(right_label, styles["sig_label"])],
+        ],
+        colWidths=[half_w, half_w],
+        rowHeights=[36, 16],
+    )
+    sig_table.setStyle(
+        TableStyle(
+            [
+                ("BOX", (0, 0), (-1, -1), 0.75, BORDER_STRONG),
+                ("LINEAFTER", (0, 0), (0, -1), 0.6, BORDER_STRONG),
+                ("ALIGN", (1, 0), (1, 0), "CENTER"),
+                ("VALIGN", (0, 0), (-1, 0), "MIDDLE"),
+                ("VALIGN", (0, 1), (-1, 1), "BOTTOM"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                ("TOPPADDING", (0, 0), (-1, 0), 4),
+                ("BOTTOMPADDING", (0, 1), (-1, 1), 5),
+            ]
+        )
+    )
+    return sig_table
+
+
+def _build_payment_receipt_block(
+    bill: dict[str, Any],
+    settings: dict[str, Any],
+    totals: dict[str, float],
+    styles: dict[str, ParagraphStyle],
+    usable_width: float,
+) -> Table:
+    payments = bill.get("payments", []) or []
+    upi_id = str(settings.get("upi_id", "")).strip()
+    payee = str(settings.get("upi_payee_name", "")).strip() or str(settings.get("hotel_name", "")).strip()
+    qr_img = _build_upi_qr_image(upi_id, payee, totals["balance_due"], size_pt=68.0)
+
+    pay_width = usable_width - 108.0 if qr_img is not None else usable_width
+    pay_cols = [34, 96, pay_width - 34 - 96 - 118, 118]
+    pay_rows: list[list[Any]] = [
+        [Paragraph("PAYMENT RECEIPT", styles["box_head"]), "", "", ""],
+        [
+            Paragraph("NO.", styles["th_center"]),
+            Paragraph("Date", styles["th_center"]),
+            Paragraph("Payment Type", styles["th_left"]),
+            Paragraph("Amount", styles["th_right"]),
+        ],
+    ]
+
+    if payments:
+        for idx, p in enumerate(payments, start=1):
+            pay_rows.append(
+                [
+                    Paragraph(str(idx), styles["td_center"]),
+                    Paragraph(_esc(format_display_date(str(p.get("payment_date", "")))), styles["td_center"]),
+                    Paragraph(_esc(p.get("payment_type", "Cash")), styles["td_left"]),
+                    Paragraph(f"₹ {format_inr(float(p.get('amount', 0.0)))}", styles["td_right"]),
+                ]
+            )
+    else:
+        pay_rows.append([Paragraph("No Payment Received...", styles["muted_center"]), "", "", ""])
+
+    pay_rows.append(
+        [
+            "",
+            "",
+            Paragraph("<b>Total Paid</b>", styles["td_right_bold"]),
+            Paragraph(f"₹ {format_inr(totals['total_paid'])}", styles["td_right_bold"]),
+        ]
+    )
+    pay_rows.append(
+        [
+            "",
+            "",
+            Paragraph("<b>Balance</b>", styles["td_right_bold"]),
+            Paragraph(f"₹ {format_inr(totals['balance_due'])}", styles["td_right_bold"]),
+        ]
+    )
+
+    pay_table = Table(pay_rows, colWidths=pay_cols)
+    pay_style = [
+        ("BOX", (0, 0), (-1, -1), 0.75, BORDER_STRONG),
+        ("INNERGRID", (0, 1), (-1, -1), 0.4, BORDER_COLOR),
+        ("SPAN", (0, 0), (-1, 0)),
+        ("BACKGROUND", (0, 0), (-1, 0), HEADER_BG),
+        ("BACKGROUND", (0, 1), (-1, 1), ALT_ROW_BG),
+        ("BACKGROUND", (0, -1), (-1, -1), HIGHLIGHT_BG),
+        ("SPAN", (0, -2), (1, -2)),
+        ("SPAN", (0, -1), (1, -1)),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+        ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+    ]
+    if not payments:
+        pay_style.append(("SPAN", (0, 2), (-1, 2)))
+        pay_style.append(("TOPPADDING", (0, 2), (-1, 2), 7))
+        pay_style.append(("BOTTOMPADDING", (0, 2), (-1, 2), 7))
+
+    pay_table.setStyle(TableStyle(pay_style))
+
+    if qr_img is None:
+        return pay_table
+
+    qr_box = Table(
+        [
+            [Paragraph("<b>Scan to Pay Balance</b>", styles["th_center"])],
+            [qr_img],
+            [Paragraph(f"UPI: {_esc(upi_id)}", styles["td_center"])],
+        ],
+        colWidths=[100],
+    )
+    qr_box.setStyle(
+        TableStyle(
+            [
+                ("BOX", (0, 0), (-1, -1), 0.75, BORDER_STRONG),
+                ("BACKGROUND", (0, 0), (-1, 0), HEADER_BG),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                ("TOPPADDING", (0, 0), (-1, -1), 3),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ]
+        )
+    )
+    wrapper = Table([[pay_table, qr_box]], colWidths=[pay_width + 8, 100])
+    wrapper.setStyle(
+        TableStyle(
+            [
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("TOPPADDING", (0, 0), (-1, -1), 0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+            ]
+        )
+    )
+    return wrapper
+
+
+def _build_classic_page1(
+    bill: dict[str, Any],
+    settings: dict[str, Any],
+    styles: dict[str, ParagraphStyle],
+    usable_width: float,
+) -> list[Any]:
+    story: list[Any] = []
     hotel_name = str(settings.get("hotel_name", "")).strip() or "Hotel"
     address = str(settings.get("address", "")).strip()
     phones = str(settings.get("phones", "")).strip()
@@ -293,24 +785,403 @@ def generate_booking_voucher_pdf(
     website = str(settings.get("website", "")).strip()
     hotel_gstin = str(settings.get("gstin", "")).strip()
     hsn_default = str(settings.get("hsn_code", "9963")).strip() or "9963"
+    footer_text = str(settings.get("footer_text", "E. & O.E.")).strip() or "E. & O.E."
 
-    # ------------------------------------------------------------------
-    # 1. HEADER WITH LOGO, HOTEL DETAILS & "BOOKING VOUCHER" TITLE
-    # ------------------------------------------------------------------
-    logo_img = _build_logo_flowable(settings.get("logo_data"))
+    # 1. Header: logo left, hotel details centered, "BOOKING VOUCHER" top right
+    logo_img = _image_from_bytes(settings.get("logo_data"), max_w=82.0, max_h=54.0)
+    center_meta: list[str] = []
+    if address:
+        center_meta.append(_esc(address).replace("\n", "<br/>"))
+    contact_parts = []
+    if phones:
+        contact_parts.append(f"Ph: {_esc(phones)}")
+    if email:
+        contact_parts.append(f"Email: {_esc(email)}")
+    if contact_parts:
+        center_meta.append(" | ".join(contact_parts))
+    web_gst = []
+    if website:
+        web_gst.append(f"Web: {_esc(website)}")
+    if hotel_gstin:
+        web_gst.append(f"<b>GSTIN: {_esc(hotel_gstin)}</b>")
+    if web_gst:
+        center_meta.append(" | ".join(web_gst))
 
-    hotel_lines: list[str] = [f"<b>{_esc(hotel_name)}</b>"]
+    hotel_center_block: list[Any] = [
+        _text_flowable(hotel_name, styles["hotel_name_center"], usable_width - 230, bold=True)
+    ]
+    if center_meta:
+        hotel_center_block.append(Paragraph("<br/>".join(center_meta), styles["hotel_meta_center"]))
+
+    inv_date_disp = format_display_date(str(bill.get("bill_date", "")))
+    title_badge = Table(
+        [
+            [Paragraph("BOOKING VOUCHER", styles["voucher_title"])],
+            [Paragraph(f"SAC: {_esc(hsn_default)}", styles["voucher_sub"])],
+            [Paragraph(f"Date: {_esc(inv_date_disp)}", styles["voucher_sub"])],
+        ],
+        colWidths=[126],
+    )
+    title_badge.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (0, 0), NAVY),
+                ("BACKGROUND", (0, 1), (0, 2), HEADER_BG),
+                ("BOX", (0, 0), (-1, -1), 0.75, NAVY),
+                ("LINEBELOW", (0, 1), (0, 1), 0.4, BORDER_COLOR),
+                ("TOPPADDING", (0, 0), (0, 0), 5),
+                ("BOTTOMPADDING", (0, 0), (0, 0), 5),
+                ("TOPPADDING", (0, 1), (0, 2), 2.5),
+                ("BOTTOMPADDING", (0, 1), (0, 2), 2.5),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ]
+        )
+    )
+
+    left_logo_cell: Any = logo_img if logo_img is not None else ""
+    header_table = Table(
+        [[left_logo_cell, hotel_center_block, title_badge]],
+        colWidths=[88, usable_width - 88 - 132, 132],
+    )
+    header_table.setStyle(
+        TableStyle(
+            [
+                ("BOX", (0, 0), (-1, -1), 0.8, BORDER_STRONG),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("ALIGN", (0, 0), (0, 0), "CENTER"),
+                ("ALIGN", (1, 0), (1, 0), "CENTER"),
+                ("ALIGN", (2, 0), (2, 0), "RIGHT"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ]
+        )
+    )
+    story.append(header_table)
+    story.append(Spacer(1, 6))
+
+    # 2. Guest Details (Left) & Invoice Details (Right)
+    left_w = usable_width * 0.54
+    right_w = usable_width - left_w
+
+    guest_rows = [
+        [Paragraph("Name", styles["label"]), _text_flowable(bill.get("guest_name", "-"), styles["value_bold"], left_w - 86, bold=True)],
+        [Paragraph("Guest GSTIN", styles["label"]), Paragraph(_esc(bill.get("guest_gstin") or "-"), styles["value"])],
+        [Paragraph("Company", styles["label"]), _text_flowable(bill.get("guest_company") or "-", styles["value"], left_w - 86)],
+        [Paragraph("Contact", styles["label"]), Paragraph(_esc(bill.get("guest_contact") or "-"), styles["value"])],
+        [Paragraph("Email", styles["label"]), Paragraph(_esc(bill.get("guest_email") or "-"), styles["value"])],
+    ]
+    guest_inner = Table(guest_rows, colWidths=[66, left_w - 78])
+    guest_inner.setStyle(
+        TableStyle(
+            [
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+                ("TOPPADDING", (0, 0), (-1, -1), 1.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5),
+            ]
+        )
+    )
+
+    invoice_rows = [
+        [Paragraph("Invoice No", styles["label"]), Paragraph(_esc(bill.get("invoice_no", "")), styles["value_bold"])],
+        [Paragraph("Invoice Date", styles["label"]), Paragraph(_esc(inv_date_disp), styles["value"])],
+        [Paragraph("Register No", styles["label"]), Paragraph(_esc(bill.get("register_no") or "-"), styles["value"])],
+        [Paragraph("Arrival", styles["label"]), Paragraph(_esc(format_display_date(str(bill.get("arrival_date", "")))), styles["value"])],
+        [Paragraph("Departure", styles["label"]), Paragraph(_esc(format_display_date(str(bill.get("departure_date", "")))), styles["value"])],
+        [Paragraph("Total Person", styles["label"]), Paragraph(str(bill.get("total_persons", 1)), styles["value"])],
+    ]
+    invoice_inner = Table(invoice_rows, colWidths=[72, right_w - 84])
+    invoice_inner.setStyle(
+        TableStyle(
+            [
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+                ("TOPPADDING", (0, 0), (-1, -1), 1.3),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 1.3),
+            ]
+        )
+    )
+
+    info_box = Table(
+        [[guest_inner, invoice_inner]],
+        colWidths=[left_w, right_w],
+    )
+    info_box.setStyle(
+        TableStyle(
+            [
+                ("BOX", (0, 0), (-1, -1), 0.75, BORDER_STRONG),
+                ("LINEAFTER", (0, 0), (0, -1), 0.6, BORDER_STRONG),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ]
+        )
+    )
+    story.append(info_box)
+    story.append(Spacer(1, 6))
+
+    # 3. Classic Room Table (16 columns with 2-row grouped header, repeating across pages!)
+    computed_lines, totals, gst_enabled, _, _ = _compute_lines_and_totals(bill)
+    base_widths = [18, 62, 28, 44, 44, 21, 38, 43, 30, 36, 44, 24, 34, 24, 34, 45]
+    scale = usable_width / sum(base_widths)
+    col_widths = [round(w * scale, 2) for w in base_widths]
+    # Correct rounding drift on last col
+    col_widths[-1] += round(usable_width - sum(col_widths), 2)
+
+    hdr_row1 = [
+        Paragraph("No", styles["th_center"]),
+        Paragraph("Room Type", styles["th_left"]),
+        Paragraph("HSN<br/>Code", styles["th_center"]),
+        Paragraph("Check In", styles["th_center"]),
+        Paragraph("Check Out", styles["th_center"]),
+        Paragraph("Day", styles["th_center"]),
+        Paragraph("Rate", styles["th_right"]),
+        Paragraph("Amount", styles["th_right"]),
+        Paragraph("Extra Bed", styles["th_center"]),
+        "",
+        Paragraph("Taxable<br/>Amt", styles["th_right"]),
+        Paragraph("CGST", styles["th_center"]),
+        "",
+        Paragraph("SGST", styles["th_center"]),
+        "",
+        Paragraph("Total<br/>Price", styles["th_right"]),
+    ]
+    hdr_row2 = [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        Paragraph("Qty", styles["th_center"]),
+        Paragraph("Amt", styles["th_right"]),
+        "",
+        Paragraph("Rate", styles["th_center"]),
+        Paragraph("Amt", styles["th_right"]),
+        Paragraph("Rate", styles["th_center"]),
+        Paragraph("Amt", styles["th_right"]),
+        "",
+    ]
+
+    room_data: list[list[Any]] = [hdr_row1, hdr_row2]
+    sum_amount = 0.0
+    sum_bed = 0.0
+
+    for idx, line in enumerate(computed_lines, start=1):
+        ci_d, ci_t = format_display_datetime(str(line.get("checkin_datetime", "")))
+        co_d, co_t = format_display_datetime(str(line.get("checkout_datetime", "")))
+        ci_txt = f"{_esc(ci_d)}<br/>{_esc(ci_t)}" if ci_t else _esc(ci_d)
+        co_txt = f"{_esc(co_d)}<br/>{_esc(co_t)}" if co_t else _esc(co_d)
+
+        amt = float(line.get("amount", 0.0))
+        bed_qty = int(line.get("extra_bed_qty", 0))
+        bed_amt = float(line.get("extra_bed_amount", 0.0))
+        sum_amount += amt
+        sum_bed += bed_amt
+
+        cg_r = f"{line['cgst_rate']:g}%" if gst_enabled else "0%"
+        sg_r = f"{line['sgst_rate']:g}%" if gst_enabled else "0%"
+
+        room_data.append(
+            [
+                Paragraph(str(idx), styles["td_center"]),
+                _text_flowable(line.get("room_type") or "-", styles["td_left"], col_widths[1] - 4),
+                Paragraph(_esc(line.get("hsn_code") or hsn_default), styles["td_center"]),
+                Paragraph(ci_txt, styles["td_center"]),
+                Paragraph(co_txt, styles["td_center"]),
+                Paragraph(_fmt_days(float(line.get("days", 1))), styles["td_center"]),
+                Paragraph(format_inr(float(line.get("rate", 0.0))), styles["td_right"]),
+                Paragraph(format_inr(amt), styles["td_right"]),
+                Paragraph(str(bed_qty), styles["td_center"]),
+                Paragraph(format_inr(bed_amt), styles["td_right"]),
+                Paragraph(format_inr(float(line.get("taxable_amount", 0.0))), styles["td_right"]),
+                Paragraph(cg_r, styles["td_center"]),
+                Paragraph(format_inr(float(line.get("cgst_amount", 0.0))), styles["td_right"]),
+                Paragraph(sg_r, styles["td_center"]),
+                Paragraph(format_inr(float(line.get("sgst_amount", 0.0))), styles["td_right"]),
+                Paragraph(format_inr(float(line.get("line_total", 0.0))), styles["td_right_bold"]),
+            ]
+        )
+
+    if not computed_lines:
+        room_data.append([Paragraph("No room lines added", styles["muted_center"])] + [""] * 15)
+
+    # Total row
+    room_data.append(
+        [
+            Paragraph("<b>Total</b>", styles["td_left"]),
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            Paragraph(format_inr(sum_amount), styles["td_right_bold"]),
+            "",
+            Paragraph(format_inr(sum_bed), styles["td_right_bold"]),
+            Paragraph(format_inr(totals["total_before_tax"]), styles["td_right_bold"]),
+            "",
+            Paragraph(format_inr(totals["total_cgst"]), styles["td_right_bold"]),
+            "",
+            Paragraph(format_inr(totals["total_sgst"]), styles["td_right_bold"]),
+            Paragraph(format_inr(totals["grand_total"]), styles["td_right_bold"]),
+        ]
+    )
+
+    room_table = Table(room_data, colWidths=col_widths, repeatRows=2)
+    r_cmds = [
+        ("BOX", (0, 0), (-1, -1), 0.75, BORDER_STRONG),
+        ("INNERGRID", (0, 0), (-1, -1), 0.4, BORDER_COLOR),
+        ("BACKGROUND", (0, 0), (-1, 1), HEADER_BG),
+        ("BACKGROUND", (0, -1), (-1, -1), HEADER_BG),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 2),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+        ("TOPPADDING", (0, 0), (-1, 1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, 1), 3),
+        ("TOPPADDING", (0, 2), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 2), (-1, -1), 3),
+        # Grouped header spans
+        ("SPAN", (8, 0), (9, 0)),
+        ("SPAN", (11, 0), (12, 0)),
+        ("SPAN", (13, 0), (14, 0)),
+        # Total row span
+        ("SPAN", (0, -1), (6, -1)),
+    ]
+    for c_idx in (0, 1, 2, 3, 4, 5, 6, 7, 10, 15):
+        r_cmds.append(("SPAN", (c_idx, 0), (c_idx, 1)))
+
+    if not computed_lines:
+        r_cmds.append(("SPAN", (0, 2), (-1, 2)))
+    else:
+        for row_idx in range(2, len(computed_lines) + 2):
+            if row_idx % 2 == 1:
+                r_cmds.append(("BACKGROUND", (0, row_idx), (-1, row_idx), ALT_ROW_BG))
+
+    room_table.setStyle(TableStyle(r_cmds))
+    story.append(room_table)
+    story.append(Spacer(1, 6))
+
+    # 4. Meal Plan & Notes (left) + Totals (right) + Amount in Words + E.&O.E.
+    meal_plan = str(bill.get("meal_plan") or "-").strip()
+    notes = str(bill.get("notes") or "-").strip()
+    words = amount_in_words_indian(totals["grand_total"])
+
+    left_sum_w = usable_width * 0.56
+    right_sum_w = usable_width - left_sum_w
+
+    left_inner = Table(
+        [
+            [Paragraph("Meal Plan", styles["label"]), _text_flowable(meal_plan, styles["value_bold"], left_sum_w - 78, bold=True)],
+            [Paragraph("Notes", styles["label"]), _text_flowable(notes, styles["value"], left_sum_w - 78)],
+        ],
+        colWidths=[64, left_sum_w - 76],
+    )
+    left_inner.setStyle(
+        TableStyle(
+            [
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+                ("TOPPADDING", (0, 0), (-1, -1), 2),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+            ]
+        )
+    )
+
+    totals_inner = Table(
+        [
+            [Paragraph("Total Amount Before Tax", styles["value"]), Paragraph(f"₹ {format_inr(totals['total_before_tax'])}", styles["td_right"])],
+            [Paragraph("Tax Amount: GST", styles["value"]), Paragraph(f"₹ {format_inr(totals['gst_amount'])}", styles["td_right"])],
+            [Paragraph("<b>Grand Total</b>", styles["value_bold"]), Paragraph(f"<b>₹ {format_inr(totals['grand_total'])}</b>", styles["td_right_bold"])],
+        ],
+        colWidths=[right_sum_w * 0.56 - 4, right_sum_w * 0.44 - 4],
+    )
+    totals_inner.setStyle(
+        TableStyle(
+            [
+                ("INNERGRID", (0, 0), (-1, -1), 0.35, BORDER_COLOR),
+                ("BACKGROUND", (0, -1), (-1, -1), HIGHLIGHT_BG),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                ("TOPPADDING", (0, 0), (-1, -1), 3),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ]
+        )
+    )
+
+    summary_box = Table(
+        [
+            [left_inner, totals_inner],
+            [
+                Paragraph(f"<b>Amount in Words:</b> {_esc(words)}", styles["words"]),
+                Paragraph(_esc(footer_text).replace("\n", "<br/>"), styles["eoe"]),
+            ],
+        ],
+        colWidths=[left_sum_w, right_sum_w],
+    )
+    summary_box.setStyle(
+        TableStyle(
+            [
+                ("BOX", (0, 0), (-1, -1), 0.75, BORDER_STRONG),
+                ("LINEAFTER", (0, 0), (0, 0), 0.6, BORDER_STRONG),
+                ("LINEBELOW", (0, 0), (-1, 0), 0.6, BORDER_STRONG),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ]
+        )
+    )
+
+    sig_table = _build_signature_block(hotel_name, settings, styles, usable_width, classic_labels=True)
+    pay_block = _build_payment_receipt_block(bill, settings, totals, styles, usable_width)
+
+    story.append(KeepTogether([summary_box, Spacer(1, 6), sig_table]))
+    story.append(Spacer(1, 6))
+    story.append(KeepTogether([pay_block]))
+    return story
+
+
+def _build_modern_page1(
+    bill: dict[str, Any],
+    settings: dict[str, Any],
+    styles: dict[str, ParagraphStyle],
+    usable_width: float,
+) -> list[Any]:
+    story: list[Any] = []
+    hotel_name = str(settings.get("hotel_name", "")).strip() or "Hotel"
+    address = str(settings.get("address", "")).strip()
+    phones = str(settings.get("phones", "")).strip()
+    email = str(settings.get("email", "")).strip()
+    website = str(settings.get("website", "")).strip()
+    hotel_gstin = str(settings.get("gstin", "")).strip()
+    hsn_default = str(settings.get("hsn_code", "9963")).strip() or "9963"
+    footer_text = str(settings.get("footer_text", "E. & O.E.")).strip() or "E. & O.E."
+
+    logo_img = _image_from_bytes(settings.get("logo_data"), max_w=82.0, max_h=52.0)
     hotel_info_parts: list[str] = []
     if address:
         hotel_info_parts.append(_esc(address).replace("\n", "<br/>"))
-    contact_line: list[str] = []
+    contact_line = []
     if phones:
         contact_line.append(f"Ph: {_esc(phones)}")
     if email:
         contact_line.append(f"Email: {_esc(email)}")
     if contact_line:
         hotel_info_parts.append(" | ".join(contact_line))
-    web_gst_line: list[str] = []
+    web_gst_line = []
     if website:
         web_gst_line.append(f"Web: {_esc(website)}")
     if hotel_gstin:
@@ -318,16 +1189,19 @@ def generate_booking_voucher_pdf(
     if web_gst_line:
         hotel_info_parts.append(" | ".join(web_gst_line))
 
-    hotel_block: list[Any] = [Paragraph(hotel_lines[0], styles["hotel_name"])]
+    hotel_block: list[Any] = [
+        _text_flowable(hotel_name, styles["hotel_name"], usable_width - 230, bold=True)
+    ]
     if hotel_info_parts:
         hotel_block.append(Paragraph("<br/>".join(hotel_info_parts), styles["hotel_meta"]))
 
+    inv_date_disp = format_display_date(str(bill.get("bill_date", "")))
     title_badge = Table(
         [
             [Paragraph("BOOKING VOUCHER", styles["voucher_title"])],
-            [Paragraph(f"SAC / HSN: {_esc(hsn_default)}", styles["voucher_sub"])],
+            [Paragraph(f"SAC / HSN: {_esc(hsn_default)} | {inv_date_disp}", styles["voucher_sub"])],
         ],
-        colWidths=[132],
+        colWidths=[136],
     )
     title_badge.setStyle(
         TableStyle(
@@ -346,57 +1220,42 @@ def generate_booking_voucher_pdf(
     )
 
     if logo_img is not None:
-        header_table = Table(
-            [[logo_img, hotel_block, title_badge]],
-            colWidths=[90, usable_width - 90 - 138, 138],
-        )
-        header_table.setStyle(
-            TableStyle(
-                [
-                    ("BOX", (0, 0), (-1, -1), 0.8, BORDER_STRONG),
-                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                    ("ALIGN", (0, 0), (0, 0), "CENTER"),
-                    ("ALIGN", (2, 0), (2, 0), "RIGHT"),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                    ("TOPPADDING", (0, 0), (-1, -1), 6),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-                ]
-            )
-        )
+        header_table = Table([[logo_img, hotel_block, title_badge]], colWidths=[90, usable_width - 90 - 142, 142])
+        h_cmds = [
+            ("BOX", (0, 0), (-1, -1), 0.8, BORDER_STRONG),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("ALIGN", (0, 0), (0, 0), "CENTER"),
+            ("ALIGN", (2, 0), (2, 0), "RIGHT"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ]
     else:
-        header_table = Table(
-            [[hotel_block, title_badge]],
-            colWidths=[usable_width - 138, 138],
-        )
-        header_table.setStyle(
-            TableStyle(
-                [
-                    ("BOX", (0, 0), (-1, -1), 0.8, BORDER_STRONG),
-                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                    ("ALIGN", (1, 0), (1, 0), "RIGHT"),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 8),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                    ("TOPPADDING", (0, 0), (-1, -1), 6),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-                ]
-            )
-        )
-
+        header_table = Table([[hotel_block, title_badge]], colWidths=[usable_width - 142, 142])
+        h_cmds = [
+            ("BOX", (0, 0), (-1, -1), 0.8, BORDER_STRONG),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("ALIGN", (1, 0), (1, 0), "RIGHT"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 8),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ]
+    header_table.setStyle(TableStyle(h_cmds))
     story.append(header_table)
     story.append(Spacer(1, 7))
 
-    # ------------------------------------------------------------------
-    # 2. GUEST DETAILS BOX & INVOICE DETAILS BOX
-    # ------------------------------------------------------------------
+    left_w = usable_width * 0.53
+    right_w = usable_width - left_w
     guest_rows = [
-        [Paragraph("Guest Name", styles["label"]), Paragraph(_esc(bill.get("guest_name", "-")), styles["value_bold"])],
-        [Paragraph("Company", styles["label"]), Paragraph(_esc(bill.get("guest_company") or "-"), styles["value"])],
+        [Paragraph("Guest Name", styles["label"]), _text_flowable(bill.get("guest_name", "-"), styles["value_bold"], left_w - 86, bold=True)],
+        [Paragraph("Company", styles["label"]), _text_flowable(bill.get("guest_company") or "-", styles["value"], left_w - 86)],
         [Paragraph("Guest GSTIN", styles["label"]), Paragraph(_esc(bill.get("guest_gstin") or "-"), styles["value"])],
         [Paragraph("Contact", styles["label"]), Paragraph(_esc(bill.get("guest_contact") or "-"), styles["value"])],
         [Paragraph("Email", styles["label"]), Paragraph(_esc(bill.get("guest_email") or "-"), styles["value"])],
     ]
-    guest_inner = Table(guest_rows, colWidths=[68, 215])
+    guest_inner = Table(guest_rows, colWidths=[68, left_w - 82])
     guest_inner.setStyle(
         TableStyle(
             [
@@ -411,12 +1270,13 @@ def generate_booking_voucher_pdf(
 
     invoice_rows = [
         [Paragraph("Invoice No", styles["label"]), Paragraph(_esc(bill.get("invoice_no", "")), styles["value_bold"])],
+        [Paragraph("Invoice Date", styles["label"]), Paragraph(_esc(inv_date_disp), styles["value"])],
         [Paragraph("Register No", styles["label"]), Paragraph(_esc(bill.get("register_no") or "-"), styles["value"])],
         [Paragraph("Arrival Date", styles["label"]), Paragraph(_esc(format_display_date(str(bill.get("arrival_date", "")))), styles["value"])],
         [Paragraph("Departure Date", styles["label"]), Paragraph(_esc(format_display_date(str(bill.get("departure_date", "")))), styles["value"])],
         [Paragraph("Total Persons", styles["label"]), Paragraph(str(bill.get("total_persons", 1)), styles["value"])],
     ]
-    invoice_inner = Table(invoice_rows, colWidths=[76, 174])
+    invoice_inner = Table(invoice_rows, colWidths=[76, right_w - 90])
     invoice_inner.setStyle(
         TableStyle(
             [
@@ -429,8 +1289,6 @@ def generate_booking_voucher_pdf(
         )
     )
 
-    left_w = usable_width * 0.53
-    right_w = usable_width - left_w
     info_box = Table(
         [
             [Paragraph("GUEST DETAILS", styles["box_head"]), Paragraph("INVOICE & STAY DETAILS", styles["box_head"])],
@@ -457,30 +1315,11 @@ def generate_booking_voucher_pdf(
     story.append(info_box)
     story.append(Spacer(1, 7))
 
-    # ------------------------------------------------------------------
-    # 3. ROOM CHARGES TABLE
-    # ------------------------------------------------------------------
-    gst_enabled = bool(bill.get("gst_enabled", True))
-    cgst_rate = float(bill.get("cgst_rate", 2.5))
-    sgst_rate = float(bill.get("sgst_rate", 2.5))
-
-    raw_lines = bill.get("room_lines", []) or []
-    computed_lines: list[dict[str, Any]] = []
-    for line in raw_lines:
-        calc = calculate_room_line(
-            days=float(line.get("days", 1)),
-            rate=float(line.get("rate", 0.0)),
-            extra_bed_amount=float(line.get("extra_bed_amount", 0.0)),
-            gst_enabled=gst_enabled,
-            cgst_rate=cgst_rate,
-            sgst_rate=sgst_rate,
-        )
-        computed_lines.append({**line, **calc})
-
-    col_widths = [78, 28, 49, 49, 23, 44, 48, 22, 36, 48, 37, 37, 56]
-    # Scale slightly if needed so exact sum matches usable_width
-    scale_factor = usable_width / sum(col_widths)
-    col_widths = [round(w * scale_factor, 2) for w in col_widths]
+    computed_lines, totals, gst_enabled, cgst_rate_bill, sgst_rate_bill = _compute_lines_and_totals(bill)
+    base_widths = [78, 28, 49, 49, 23, 44, 48, 22, 36, 48, 37, 37, 56]
+    scale = usable_width / sum(base_widths)
+    col_widths = [round(w * scale, 2) for w in base_widths]
+    col_widths[-1] += round(usable_width - sum(col_widths), 2)
 
     room_headers = [
         Paragraph("Room Type", styles["th_left"]),
@@ -515,7 +1354,7 @@ def generate_booking_voucher_pdf(
 
         room_table_data.append(
             [
-                Paragraph(_esc(line.get("room_type") or "-"), styles["td_left"]),
+                _text_flowable(line.get("room_type") or "-", styles["td_left"], col_widths[0] - 4),
                 Paragraph(_esc(line.get("hsn_code") or hsn_default), styles["td_center"]),
                 Paragraph(ci_txt, styles["td_center"]),
                 Paragraph(co_txt, styles["td_center"]),
@@ -532,14 +1371,8 @@ def generate_booking_voucher_pdf(
         )
 
     if not computed_lines:
-        room_table_data.append(
-            [Paragraph("No room lines added", styles["muted_center"])] + [""] * 12
-        )
+        room_table_data.append([Paragraph("No room lines added", styles["muted_center"])] + [""] * 12)
 
-    payments = bill.get("payments", []) or []
-    totals = calculate_bill_totals(computed_lines, payments)
-
-    # Sub-total row at bottom of Room Table
     room_table_data.append(
         [
             Paragraph("<b>TOTAL</b>", styles["td_left"]),
@@ -584,31 +1417,21 @@ def generate_booking_voucher_pdf(
     story.append(room_table)
     story.append(Spacer(1, 7))
 
-    # ------------------------------------------------------------------
-    # 4. MEAL PLAN + NOTES + AMOUNT IN WORDS (LEFT) & TOTALS BOX (RIGHT)
-    # ------------------------------------------------------------------
     meal_plan = str(bill.get("meal_plan") or "-").strip()
     notes = str(bill.get("notes") or "-").strip()
     amount_words = amount_in_words_indian(totals["grand_total"])
 
-    left_summary_rows = [
-        [
-            Paragraph("Meal Plan", styles["label"]),
-            Paragraph(_esc(meal_plan), styles["value_bold"]),
-        ],
-        [
-            Paragraph("Notes", styles["label"]),
-            Paragraph(_esc(notes).replace("\n", "<br/>"), styles["value"]),
-        ],
-        [
-            Paragraph("Amount in Words", styles["label"]),
-            Paragraph(_esc(amount_words), styles["words"]),
-        ],
-    ]
     left_summary_w = usable_width * 0.58
     right_summary_w = usable_width - left_summary_w
 
-    left_inner = Table(left_summary_rows, colWidths=[76, left_summary_w - 88])
+    left_inner = Table(
+        [
+            [Paragraph("Meal Plan", styles["label"]), _text_flowable(meal_plan, styles["value_bold"], left_summary_w - 88, bold=True)],
+            [Paragraph("Notes", styles["label"]), _text_flowable(notes, styles["value"], left_summary_w - 88)],
+            [Paragraph("Amount in Words", styles["label"]), Paragraph(_esc(amount_words), styles["words"])],
+        ],
+        colWidths=[76, left_summary_w - 88],
+    )
     left_inner.setStyle(
         TableStyle(
             [
@@ -622,15 +1445,14 @@ def generate_booking_voucher_pdf(
         )
     )
 
-    cgst_lbl = f"CGST ({cgst_rate:g}%)" if gst_enabled else "CGST (Off)"
-    sgst_lbl = f"SGST ({sgst_rate:g}%)" if gst_enabled else "SGST (Off)"
-
+    cgst_lbl = f"CGST ({cgst_rate_bill:g}%)" if gst_enabled else "CGST (Off)"
+    sgst_lbl = f"SGST ({sgst_rate_bill:g}%)" if gst_enabled else "SGST (Off)"
     totals_rows = [
-        [Paragraph("Total Before Tax", styles["value"]), Paragraph(f"Rs. {format_inr(totals['total_before_tax'])}", styles["td_right"])],
-        [Paragraph(cgst_lbl, styles["value"]), Paragraph(f"Rs. {format_inr(totals['total_cgst'])}", styles["td_right"])],
-        [Paragraph(sgst_lbl, styles["value"]), Paragraph(f"Rs. {format_inr(totals['total_sgst'])}", styles["td_right"])],
-        [Paragraph("Total GST Amount", styles["value_bold"]), Paragraph(f"Rs. {format_inr(totals['gst_amount'])}", styles["td_right_bold"])],
-        [Paragraph("<b>Grand Total</b>", styles["value_bold"]), Paragraph(f"Rs. {format_inr(totals['grand_total'])}", styles["td_right_bold"])],
+        [Paragraph("Total Before Tax", styles["value"]), Paragraph(f"₹ {format_inr(totals['total_before_tax'])}", styles["td_right"])],
+        [Paragraph(cgst_lbl, styles["value"]), Paragraph(f"₹ {format_inr(totals['total_cgst'])}", styles["td_right"])],
+        [Paragraph(sgst_lbl, styles["value"]), Paragraph(f"₹ {format_inr(totals['total_sgst'])}", styles["td_right"])],
+        [Paragraph("Total GST Amount", styles["value_bold"]), Paragraph(f"₹ {format_inr(totals['gst_amount'])}", styles["td_right_bold"])],
+        [Paragraph("<b>Grand Total</b>", styles["value_bold"]), Paragraph(f"<b>₹ {format_inr(totals['grand_total'])}</b>", styles["td_right_bold"])],
     ]
     totals_inner = Table(totals_rows, colWidths=[right_summary_w * 0.52 - 6, right_summary_w * 0.48 - 6])
     totals_inner.setStyle(
@@ -647,10 +1469,7 @@ def generate_booking_voucher_pdf(
         )
     )
 
-    summary_split = Table(
-        [[left_inner, totals_inner]],
-        colWidths=[left_summary_w, right_summary_w],
-    )
+    summary_split = Table([[left_inner, totals_inner]], colWidths=[left_summary_w, right_summary_w])
     summary_split.setStyle(
         TableStyle(
             [
@@ -668,128 +1487,60 @@ def generate_booking_voucher_pdf(
             ]
         )
     )
-    story.append(summary_split)
-    story.append(Spacer(1, 8))
 
-    # ------------------------------------------------------------------
-    # 5. MANAGER / GUEST SIGNATURE BOXES
-    # ------------------------------------------------------------------
-    half_w = usable_width / 2.0
-    sig_table = Table(
-        [
-            [
-                Paragraph("", styles["sig_top"]),
-                Paragraph(f"For {_esc(hotel_name)}", styles["sig_top"]),
-            ],
-            [
-                Paragraph("Guest Signature", styles["sig_label"]),
-                Paragraph("Manager / Authorized Signatory", styles["sig_label"]),
-            ],
-        ],
-        colWidths=[half_w, half_w],
-        rowHeights=[28, 16],
+    eoe_para = Paragraph(_esc(footer_text).replace("\n", "<br/>"), styles["eoe"])
+    sig_table = _build_signature_block(hotel_name, settings, styles, usable_width, classic_labels=False)
+    pay_table = _build_payment_receipt_block(bill, settings, totals, styles, usable_width)
+
+    story.append(KeepTogether([summary_split, Spacer(1, 3), eoe_para, Spacer(1, 5), sig_table]))
+    story.append(Spacer(1, 7))
+    story.append(KeepTogether([pay_table]))
+    return story
+
+
+def generate_booking_voucher_pdf(
+    bill: dict[str, Any],
+    settings: dict[str, Any],
+    output_path: Path | str,
+    layout: str | None = None,
+) -> Path:
+    """Generate a multi-page BOOKING VOUCHER PDF (Classic or Modern + flowing Terms & Policy)."""
+    reg_font, bold_font = ensure_pdf_fonts()
+    styles = _build_styles(reg_font, bold_font)
+
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    usable_width = A4[0] - 32.0  # 16pt left/right margins (~563.27 pt)
+
+    doc = SimpleDocTemplate(
+        str(dest),
+        pagesize=A4,
+        leftMargin=16,
+        rightMargin=16,
+        topMargin=16,
+        bottomMargin=34,
+        title=f"Booking Voucher - {bill.get('invoice_no', '')}",
+        author=settings.get("hotel_name", "HotelBilling"),
     )
-    sig_table.setStyle(
-        TableStyle(
-            [
-                ("BOX", (0, 0), (-1, -1), 0.75, BORDER_STRONG),
-                ("LINEAFTER", (0, 0), (0, -1), 0.6, BORDER_STRONG),
-                ("VALIGN", (0, 0), (-1, 0), "TOP"),
-                ("VALIGN", (0, 1), (-1, 1), "BOTTOM"),
-                ("LEFTPADDING", (0, 0), (-1, -1), 8),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
-                ("TOPPADDING", (0, 0), (-1, 0), 4),
-                ("BOTTOMPADDING", (0, 1), (-1, 1), 5),
-            ]
-        )
-    )
-    story.append(sig_table)
-    story.append(Spacer(1, 8))
 
-    # ------------------------------------------------------------------
-    # 6. PAYMENT RECEIPT TABLE WITH BALANCE
-    # ------------------------------------------------------------------
-    pay_cols = [38, 120, usable_width - 38 - 120 - 135, 135]
-    pay_rows: list[list[Any]] = [
-        [Paragraph("PAYMENT RECEIPT", styles["box_head"]), "", "", ""],
-        [
-            Paragraph("S.No", styles["th_center"]),
-            Paragraph("Payment Date", styles["th_center"]),
-            Paragraph("Payment Mode", styles["th_left"]),
-            Paragraph("Amount", styles["th_right"]),
-        ],
-    ]
-
-    if payments:
-        for idx, p in enumerate(payments, start=1):
-            pay_rows.append(
-                [
-                    Paragraph(str(idx), styles["td_center"]),
-                    Paragraph(_esc(format_display_date(str(p.get("payment_date", "")))), styles["td_center"]),
-                    Paragraph(_esc(p.get("payment_type", "Cash")), styles["td_left"]),
-                    Paragraph(f"Rs. {format_inr(float(p.get('amount', 0.0)))}", styles["td_right"]),
-                ]
-            )
+    mode = (layout or str(settings.get("pdf_layout", "classic"))).strip().lower()
+    if mode == "modern":
+        story = _build_modern_page1(bill, settings, styles, usable_width)
     else:
-        pay_rows.append(
-            [Paragraph("No Payment Received...", styles["muted_center"]), "", "", ""]
-        )
-
-    pay_rows.append(
-        [
-            "",
-            "",
-            Paragraph("<b>Total Paid</b>", styles["td_right_bold"]),
-            Paragraph(f"Rs. {format_inr(totals['total_paid'])}", styles["td_right_bold"]),
-        ]
-    )
-    pay_rows.append(
-        [
-            "",
-            "",
-            Paragraph("<b>Balance Due</b>", styles["td_right_bold"]),
-            Paragraph(f"Rs. {format_inr(totals['balance_due'])}", styles["td_right_bold"]),
-        ]
-    )
-
-    pay_table = Table(pay_rows, colWidths=pay_cols)
-    pay_style = [
-        ("BOX", (0, 0), (-1, -1), 0.75, BORDER_STRONG),
-        ("INNERGRID", (0, 1), (-1, -1), 0.4, BORDER_COLOR),
-        ("SPAN", (0, 0), (-1, 0)),
-        ("BACKGROUND", (0, 0), (-1, 0), HEADER_BG),
-        ("BACKGROUND", (0, 1), (-1, 1), ALT_ROW_BG),
-        ("BACKGROUND", (0, -1), (-1, -1), HIGHLIGHT_BG),
-        ("SPAN", (0, -2), (1, -2)),
-        ("SPAN", (0, -1), (1, -1)),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 6),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-        ("TOPPADDING", (0, 0), (-1, -1), 4),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-    ]
-    if not payments:
-        pay_style.append(("SPAN", (0, 2), (-1, 2)))
-        pay_style.append(("TOPPADDING", (0, 2), (-1, 2), 8))
-        pay_style.append(("BOTTOMPADDING", (0, 2), (-1, 2), 8))
-
-    pay_table.setStyle(TableStyle(pay_style))
-    story.append(pay_table)
+        story = _build_classic_page1(bill, settings, styles, usable_width)
 
     # ------------------------------------------------------------------
-    # PAGE 2: TERMS & POLICY
+    # TERMS & POLICY (Page 2+, flowing across pages if long)
     # ------------------------------------------------------------------
     story.append(PageBreak())
-
+    hotel_name = str(settings.get("hotel_name", "")).strip() or "Hotel"
     terms_header = Table(
         [
             [
-                Paragraph(f"<b>{_esc(hotel_name)}</b>", styles["box_head"]),
-                Paragraph(f"<b>TERMS &amp; POLICY</b>", styles["box_head"]),
-                Paragraph(
-                    f"Invoice No: <b>{_esc(bill.get('invoice_no', ''))}</b>",
-                    styles["td_right"],
-                ),
+                _text_flowable(hotel_name, styles["box_head"], usable_width * 0.38, bold=True),
+                Paragraph("<b>TERMS &amp; POLICY</b>", styles["box_head"]),
+                Paragraph(f"Invoice No: <b>{_esc(bill.get('invoice_no', ''))}</b>", styles["td_right"]),
             ]
         ],
         colWidths=[usable_width * 0.40, usable_width * 0.30, usable_width * 0.30],
@@ -803,44 +1554,82 @@ def generate_booking_voucher_pdf(
                 ("ALIGN", (1, 0), (1, 0), "CENTER"),
                 ("LEFTPADDING", (0, 0), (-1, -1), 8),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 8),
-                ("TOPPADDING", (0, 0), (-1, -1), 7),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+                ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
             ]
         )
     )
     story.append(terms_header)
-    story.append(Spacer(1, 10))
-
-    raw_terms = str(settings.get("terms_policy", "")).strip() or "No terms and policy configured."
-    paragraphs: list[Paragraph] = []
-    for line in raw_terms.splitlines():
-        stripped = line.strip()
-        if stripped:
-            paragraphs.append(Paragraph(_esc(stripped), styles["terms_body"]))
-        else:
-            paragraphs.append(Paragraph("&nbsp;", styles["terms_body"]))
-
-    terms_box_rows = [[p] for p in paragraphs]
-    terms_box = Table(terms_box_rows, colWidths=[usable_width])
-    terms_box.setStyle(
-        TableStyle(
-            [
-                ("BOX", (0, 0), (-1, -1), 0.75, BORDER_STRONG),
-                ("LEFTPADDING", (0, 0), (-1, -1), 12),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 12),
-                ("TOPPADDING", (0, 0), (-1, -1), 3),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-                ("TOPPADDING", (0, 0), (-1, 0), 10),
-                ("BOTTOMPADDING", (0, -1), (-1, -1), 12),
-            ]
+    story.append(Spacer(1, 8))
+    story.extend(
+        build_terms_flowables(
+            str(settings.get("terms_policy", "")),
+            styles,
+            usable_width,
         )
     )
-    story.append(terms_box)
 
     inv_no = str(bill.get("invoice_no", ""))
+    footer_note = str(settings.get("footer_text", "E. & O.E.")).strip()
     doc.build(
         story,
-        onFirstPage=lambda c, d: _draw_page_footer(c, d, hotel_name, inv_no),
-        onLaterPages=lambda c, d: _draw_page_footer(c, d, hotel_name, inv_no),
+        onFirstPage=lambda c, d: _draw_page_footer(c, d, hotel_name, inv_no, footer_note),
+        onLaterPages=lambda c, d: _draw_page_footer(c, d, hotel_name, inv_no, footer_note),
     )
+    return dest
+
+
+def generate_booking_voucher_qt_pdf(
+    bill: dict[str, Any],
+    settings: dict[str, Any],
+    output_path: Path | str,
+) -> Path:
+    """Qt-based QTextDocument + QPrinter fallback PDF renderer for full complex-script shaping."""
+    from PySide6 import QtCore, QtGui, QtPrintSupport
+
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    computed_lines, totals, gst_enabled, _, _ = _compute_lines_and_totals(bill)
+    hotel_name = escape(str(settings.get("hotel_name", "Hotel")))
+    inv_no = escape(str(bill.get("invoice_no", "")))
+    guest_name = escape(str(bill.get("guest_name", "")))
+    terms_html = "<br/>".join(
+        escape(line) for line in str(settings.get("terms_policy", "")).splitlines()
+    )
+
+    rows_html = ""
+    for idx, line in enumerate(computed_lines, start=1):
+        rows_html += (
+            f"<tr><td>{idx}</td><td>{escape(str(line.get('room_type', '')))}</td>"
+            f"<td>{escape(str(line.get('hsn_code', '')))}</td>"
+            f"<td>{_fmt_days(float(line.get('days', 1)))}</td>"
+            f"<td align='right'>₹ {format_inr(float(line.get('line_total', 0.0)))}</td></tr>"
+        )
+
+    html = f"""
+    <html><body style="font-family: 'Noto Sans', sans-serif; font-size: 9pt;">
+    <h2 style="margin:0; color:#1E3A5F;">{hotel_name} — BOOKING VOUCHER</h2>
+    <p><b>Invoice No:</b> {inv_no} &nbsp; | &nbsp; <b>Date:</b> {escape(format_display_date(str(bill.get('bill_date', ''))))}</p>
+    <p><b>Guest Name:</b> {guest_name} &nbsp; | &nbsp; <b>Contact:</b> {escape(str(bill.get('guest_contact', '')))}</p>
+    <table border="1" cellspacing="0" cellpadding="4" width="100%">
+      <tr bgcolor="#F1F5F9"><th>No</th><th>Room Type</th><th>HSN</th><th>Days</th><th>Line Total</th></tr>
+      {rows_html}
+    </table>
+    <p><b>Grand Total:</b> ₹ {format_inr(totals['grand_total'])} ({escape(amount_in_words_indian(totals['grand_total']))})</p>
+    <p><b>Balance Due:</b> ₹ {format_inr(totals['balance_due'])}</p>
+    <div style="page-break-before: always;">
+      <h3>TERMS &amp; POLICY</h3>
+      <p>{terms_html}</p>
+    </div>
+    </body></html>
+    """
+
+    printer = QtPrintSupport.QPrinter(QtPrintSupport.QPrinter.PrinterMode.HighResolution)
+    printer.setOutputFormat(QtPrintSupport.QPrinter.OutputFormat.PdfFormat)
+    printer.setOutputFileName(str(dest))
+    printer.setPageSize(QtGui.QPageSize(QtGui.QPageSize.PageSizeId.A4))
+
+    doc = QtGui.QTextDocument()
+    doc.setHtml(html)
+    doc.print_(printer)
     return dest

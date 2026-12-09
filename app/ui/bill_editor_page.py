@@ -355,7 +355,7 @@ class BillEditorPage(QtWidgets.QWidget):
 
         grand_title = QtWidgets.QLabel("Grand Total", self)
         grand_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #0F172A;")
-        self.grand_total_lbl = QtWidgets.QLabel("Rs. 0.00", self)
+        self.grand_total_lbl = QtWidgets.QLabel("₹ 0.00", self)
         self.grand_total_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
         self.grand_total_lbl.setStyleSheet("font-size: 16px; font-weight: 700; color: #1D4ED8;")
 
@@ -404,7 +404,7 @@ class BillEditorPage(QtWidgets.QWidget):
         pay_card.main_layout.addWidget(self.no_payment_lbl)
 
         self.payment_table = QtWidgets.QTableWidget(0, 4, self)
-        self.payment_table.setHorizontalHeaderLabels(["Payment Date", "Payment Type", "Amount (Rs.)", ""])
+        self.payment_table.setHorizontalHeaderLabels(["Payment Date", "Payment Type", "Amount (₹)", ""])
         self.payment_table.verticalHeader().setVisible(False)
         self.payment_table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.NoSelection)
         self.payment_table.setMinimumHeight(130)
@@ -419,12 +419,12 @@ class BillEditorPage(QtWidgets.QWidget):
         bal_bar = QtWidgets.QHBoxLayout()
         bal_bar.addStretch(1)
         bal_bar.addWidget(QtWidgets.QLabel("Total Paid:", self))
-        self.total_paid_lbl = QtWidgets.QLabel("Rs. 0.00", self)
+        self.total_paid_lbl = QtWidgets.QLabel("₹ 0.00", self)
         self.total_paid_lbl.setStyleSheet("font-weight: 700; color: #047857; font-size: 13px;")
         bal_bar.addWidget(self.total_paid_lbl)
         bal_bar.addSpacing(24)
         bal_bar.addWidget(QtWidgets.QLabel("Balance Due:", self))
-        self.balance_due_lbl = QtWidgets.QLabel("Rs. 0.00", self)
+        self.balance_due_lbl = QtWidgets.QLabel("₹ 0.00", self)
         self.balance_due_lbl.setStyleSheet("font-weight: 700; color: #B91C1C; font-size: 14px;")
         bal_bar.addWidget(self.balance_due_lbl)
         pay_card.main_layout.addLayout(bal_bar)
@@ -435,7 +435,7 @@ class BillEditorPage(QtWidgets.QWidget):
         outer.addWidget(scroll, 1)
 
     def _make_total_value_lbl(self) -> QtWidgets.QLabel:
-        lbl = QtWidgets.QLabel("Rs. 0.00", self)
+        lbl = QtWidgets.QLabel("₹ 0.00", self)
         lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
         lbl.setStyleSheet("font-weight: 600; color: #0F172A;")
         return lbl
@@ -1046,16 +1046,16 @@ class BillEditorPage(QtWidgets.QWidget):
         self.cgst_title_lbl.setText(f"CGST ({self._cgst_rate:g}%)" if gst_on else "CGST (Off)")
         self.sgst_title_lbl.setText(f"SGST ({self._sgst_rate:g}%)" if gst_on else "SGST (Off)")
 
-        self.total_before_tax_lbl.setText(f"Rs. {format_inr(totals['total_before_tax'])}")
-        self.total_cgst_lbl.setText(f"Rs. {format_inr(totals['total_cgst'])}")
-        self.total_sgst_lbl.setText(f"Rs. {format_inr(totals['total_sgst'])}")
-        self.gst_amount_lbl.setText(f"Rs. {format_inr(totals['gst_amount'])}")
-        self.grand_total_lbl.setText(f"Rs. {format_inr(totals['grand_total'])}")
+        self.total_before_tax_lbl.setText(f"₹ {format_inr(totals['total_before_tax'])}")
+        self.total_cgst_lbl.setText(f"₹ {format_inr(totals['total_cgst'])}")
+        self.total_sgst_lbl.setText(f"₹ {format_inr(totals['total_sgst'])}")
+        self.gst_amount_lbl.setText(f"₹ {format_inr(totals['gst_amount'])}")
+        self.grand_total_lbl.setText(f"₹ {format_inr(totals['grand_total'])}")
         self.amount_words_lbl.setText(amount_in_words_indian(totals["grand_total"]))
 
-        self.total_paid_lbl.setText(f"Rs. {format_inr(totals['total_paid'])}")
+        self.total_paid_lbl.setText(f"₹ {format_inr(totals['total_paid'])}")
         bal = totals["balance_due"]
-        self.balance_due_lbl.setText(f"Rs. {format_inr(bal)}")
+        self.balance_due_lbl.setText(f"₹ {format_inr(bal)}")
         if bal > 0.009:
             self.balance_due_lbl.setStyleSheet("font-weight: 700; color: #B91C1C; font-size: 14px;")
         else:

@@ -12,7 +12,12 @@ from PySide6 import QtCore, QtPdf, QtWidgets
 
 from app.db import Database
 from app.exporter import export_bills_to_csv, export_bills_to_excel
-from app.pdf_generator import generate_booking_voucher_pdf
+from app.pdf_generator import (
+    build_upi_uri,
+    ensure_pdf_fonts,
+    generate_booking_voucher_pdf,
+    generate_booking_voucher_qt_pdf,
+)
 
 
 def _sample_logo_bytes() -> bytes:
@@ -153,3 +158,86 @@ def test_excel_and_csv_export(tmp_path: Path) -> None:
     assert rows[0][0] == "Invoice No"
     assert rows[1][0] == "037-00001"
     assert rows[1][3] == "Anita Desai"
+
+
+def test_pdf_unicode_classic_modern_indic_qr_signature_and_long_terms(tmp_path: Path) -> None:
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    assert app is not None
+
+    reg_font, bold_font = ensure_pdf_fonts()
+    assert reg_font == "NotoSans"
+    assert bold_font == "NotoSans-Bold"
+
+    uri = build_upi_uri("hotel@okicici", "Grand Heritage", 1234.5)
+    assert uri.startswith("upi://pay?")
+    assert "pa=hotel%40okicici" in uri
+    assert "am=1234.50" in uri
+    assert "cu=INR" in uri
+
+    db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+    settings = db.get_settings()
+    settings["hotel_name"] = "Shree Palace"
+    settings["pdf_layout"] = "classic"
+    settings["footer_text"] = "E. & O.E.\nBank: SBI, A/c 99887766"
+    settings["upi_id"] = "shreepalace@okicici"
+    settings["upi_payee_name"] = "Shree Palace"
+    settings["logo_data"] = _sample_logo_bytes()
+    settings["signature_data"] = _sample_logo_bytes()
+    # Long multi-section markup terms that should flow across multiple pages
+    long_terms = [
+        "**Check-In & Check-Out Policy**",
+        "Check-In Rules:",
+        "- Standard check-in is **12:00 PM** and check-out is **10:00 AM**.",
+        "• Government photo ID is mandatory for all adult guests.",
+    ] + [f"- Clause {i}: Additional hotel occupancy, tariff, and safety regulation details." for i in range(1, 75)]
+    settings["terms_policy"] = "\n".join(long_terms)
+    db.save_settings(settings)
+
+    room_lines = [
+        {
+            "room_type": f"Deluxe Room {i}",
+            "hsn_code": "9963",
+            "checkin_datetime": "2026-12-09 12:00",
+            "checkout_datetime": "2026-12-10 10:00",
+            "days": 1,
+            "rate": 3000.0,
+            "extra_bed_qty": 1 if i == 1 else 0,
+            "extra_bed_amount": 500.0 if i == 1 else 0.0,
+        }
+        for i in range(1, 14)
+    ]
+    bill_id = db.save_bill(
+        {
+            "invoice_no": "037-00901",
+            "bill_date": "2026-12-09",
+            "guest_name": "राजेश शर्मा / હર્ષદ પટેલ",
+            "guest_company": "શ્રી ટ્રાવેલ્સ",
+            "arrival_date": "2026-12-09",
+            "departure_date": "2026-12-10",
+            "room_lines": room_lines,
+            "payments": [{"payment_date": "2026-12-09", "payment_type": "UPI", "amount": 5000.0}],
+        }
+    )
+    bill = db.get_bill(bill_id)
+    assert bill is not None
+
+    classic_pdf = tmp_path / "classic_long.pdf"
+    generate_booking_voucher_pdf(bill, db.get_settings(), classic_pdf, layout="classic")
+    doc = QtPdf.QPdfDocument()
+    assert doc.load(str(classic_pdf)) == QtPdf.QPdfDocument.Error.None_
+    # Many rooms + flowing long terms should span >= 3 pages cleanly
+    assert doc.pageCount() >= 3
+    doc.close()
+
+    modern_pdf = tmp_path / "modern_long.pdf"
+    generate_booking_voucher_pdf(bill, db.get_settings(), modern_pdf, layout="modern")
+    assert doc.load(str(modern_pdf)) == QtPdf.QPdfDocument.Error.None_
+    assert doc.pageCount() >= 3
+    doc.close()
+
+    qt_pdf = tmp_path / "qt_fallback.pdf"
+    generate_booking_voucher_qt_pdf(bill, db.get_settings(), qt_pdf)
+    assert qt_pdf.exists() and qt_pdf.stat().st_size > 1000
+    assert doc.load(str(qt_pdf)) == QtPdf.QPdfDocument.Error.None_
+    assert doc.pageCount() >= 2
+    doc.close()

@@ -114,6 +114,7 @@ class Database:
             migrations = [
                 (1, self._migrate_v1),
                 (2, self._migrate_v2),
+                (3, self._migrate_v3),
             ]
             for version, fn in migrations:
                 if version > current:
@@ -286,6 +287,21 @@ class Database:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_bills_deleted_at ON bills(deleted_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_bills_status ON bills(status)")
 
+    def _migrate_v3(self, conn: sqlite3.Connection) -> None:
+        """Add PDF layout mode, footer text, manager signature/stamp, and UPI QR settings."""
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(settings)").fetchall()}
+        additions = [
+            ("pdf_layout", "TEXT NOT NULL DEFAULT 'classic'"),
+            ("footer_text", "TEXT NOT NULL DEFAULT 'E. & O.E.'"),
+            ("signature_data", "BLOB"),
+            ("signature_filename", "TEXT NOT NULL DEFAULT ''"),
+            ("upi_id", "TEXT NOT NULL DEFAULT ''"),
+            ("upi_payee_name", "TEXT NOT NULL DEFAULT ''"),
+        ]
+        for col_name, col_def in additions:
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE settings ADD COLUMN {col_name} {col_def}")
+
     # ------------------------------------------------------------------
     # Backups (Daily Auto-backup + Export / Import)
     # ------------------------------------------------------------------
@@ -393,6 +409,9 @@ class Database:
 
     def save_settings(self, data: dict[str, Any]) -> None:
         now = _now_iso()
+        pdf_layout = str(data.get("pdf_layout", "classic")).strip().lower()
+        if pdf_layout not in ("classic", "modern"):
+            pdf_layout = "classic"
         with self.connect() as conn:
             conn.execute(
                 """
@@ -415,6 +434,12 @@ class Database:
                     default_checkin_time = ?,
                     default_checkout_time = ?,
                     terms_policy = ?,
+                    pdf_layout = ?,
+                    footer_text = ?,
+                    signature_data = ?,
+                    signature_filename = ?,
+                    upi_id = ?,
+                    upi_payee_name = ?,
                     updated_at = ?
                 WHERE id = 1
                 """,
@@ -437,6 +462,12 @@ class Database:
                     str(data.get("default_checkin_time", "12:00 PM")).strip() or "12:00 PM",
                     str(data.get("default_checkout_time", "10:00 AM")).strip() or "10:00 AM",
                     str(data.get("terms_policy", "")),
+                    pdf_layout,
+                    str(data.get("footer_text", "E. & O.E.")).strip(),
+                    data.get("signature_data"),
+                    str(data.get("signature_filename", "")).strip(),
+                    str(data.get("upi_id", "")).strip(),
+                    str(data.get("upi_payee_name", "")).strip(),
                     now,
                 ),
             )

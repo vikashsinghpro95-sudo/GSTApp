@@ -316,11 +316,11 @@ class BillsListPage(QtWidgets.QWidget):
             sum_paid += paid
             sum_due += max(0.0, bal)
 
-            grand_item = QtWidgets.QTableWidgetItem(f"Rs. {format_inr(grand)}")
+            grand_item = QtWidgets.QTableWidgetItem(f"₹ {format_inr(grand)}")
             grand_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
-            paid_item = QtWidgets.QTableWidgetItem(f"Rs. {format_inr(paid)}")
+            paid_item = QtWidgets.QTableWidgetItem(f"₹ {format_inr(paid)}")
             paid_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
-            bal_item = QtWidgets.QTableWidgetItem(f"Rs. {format_inr(bal)}")
+            bal_item = QtWidgets.QTableWidgetItem(f"₹ {format_inr(bal)}")
             bal_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
             bal_item.setFont(QtGui.QFont(self.font().family(), -1, QtGui.QFont.Weight.Bold))
             if bal > 0.009:
@@ -342,8 +342,8 @@ class BillsListPage(QtWidgets.QWidget):
 
         prefix = "Recycle Bin: " if self._recycle_bin_mode else ""
         self.summary_lbl.setText(
-            f"{prefix}{len(bills)} bill(s) shown  |  Total Billed: Rs. {format_inr(sum_total)}  |  "
-            f"Paid: Rs. {format_inr(sum_paid)}  |  Balance Due: Rs. {format_inr(sum_due)}"
+            f"{prefix}{len(bills)} bill(s) shown  |  Total Billed: ₹ {format_inr(sum_total)}  |  "
+            f"Paid: ₹ {format_inr(sum_paid)}  |  Balance Due: ₹ {format_inr(sum_due)}"
         )
         self._update_buttons()
 

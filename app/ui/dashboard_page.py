@@ -130,11 +130,11 @@ class DashboardPage(QtWidgets.QWidget):
             "Check-in scheduled today" if arr_count == 1 else "Check-ins scheduled today",
         )
         self.billed_card.set_data(
-            f"Rs. {format_inr(summary['total_billed'])}",
+            f"₹ {format_inr(summary['total_billed'])}",
             f"Across {summary['total_bills']} total bill(s)",
         )
         self.pending_card.set_data(
-            f"Rs. {format_inr(summary['pending_balance'])}",
+            f"₹ {format_inr(summary['pending_balance'])}",
             f"{summary['pending_count']} bill(s) with balance due",
         )
 
@@ -164,7 +164,7 @@ class DashboardPage(QtWidgets.QWidget):
             pers_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
 
             bal = float(b.get("balance_due", 0.0))
-            bal_item = QtWidgets.QTableWidgetItem(f"Rs. {format_inr(bal)}")
+            bal_item = QtWidgets.QTableWidgetItem(f"₹ {format_inr(bal)}")
             bal_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
             if bal > 0.009:
                 bal_item.setForeground(QtGui.QColor("#B91C1C"))
@@ -198,10 +198,10 @@ class DashboardPage(QtWidgets.QWidget):
             arr_item = QtWidgets.QTableWidgetItem(format_display_date(b["arrival_date"]))
             arr_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
 
-            total_item = QtWidgets.QTableWidgetItem(f"Rs. {format_inr(float(b['grand_total']))}")
+            total_item = QtWidgets.QTableWidgetItem(f"₹ {format_inr(float(b['grand_total']))}")
             total_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
 
-            bal_item = QtWidgets.QTableWidgetItem(f"Rs. {format_inr(float(b['balance_due']))}")
+            bal_item = QtWidgets.QTableWidgetItem(f"₹ {format_inr(float(b['balance_due']))}")
             bal_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
             bal_item.setForeground(QtGui.QColor("#B91C1C"))
             bal_item.setFont(QtGui.QFont(self.font().family(), -1, QtGui.QFont.Weight.Bold))

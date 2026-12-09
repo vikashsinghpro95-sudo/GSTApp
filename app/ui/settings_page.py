@@ -10,6 +10,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from app.db import Database, InvalidBackupError
 from app.ui.widgets import (
+    NoWheelComboBox,
     NoWheelDoubleSpinBox,
     NoWheelSpinBox,
     SectionCard,
@@ -31,6 +32,8 @@ class SettingsPage(QtWidgets.QWidget):
         self.db = db
         self._logo_data: bytes | None = None
         self._logo_filename: str = ""
+        self._signature_data: bytes | None = None
+        self._signature_filename: str = ""
         self._build_ui()
         self.refresh()
 
@@ -220,7 +223,7 @@ class SettingsPage(QtWidgets.QWidget):
         room_card.main_layout.addLayout(room_toolbar)
 
         self.room_types_table = QtWidgets.QTableWidget(0, 3, self)
-        self.room_types_table.setHorizontalHeaderLabels(["Room Type Name", "Default Rate (Rs.)", "HSN / SAC"])
+        self.room_types_table.setHorizontalHeaderLabels(["Room Type Name", "Default Rate (₹)", "HSN / SAC"])
         self.room_types_table.verticalHeader().setVisible(False)
         self.room_types_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.room_types_table.setMinimumHeight(180)
@@ -254,8 +257,69 @@ class SettingsPage(QtWidgets.QWidget):
         masters_row.addWidget(meal_card, 2)
         layout.addLayout(masters_row)
 
-        # 4. Terms & Policy (Page 2 of PDF)
-        terms_card = SectionCard("Terms & Policy (Printed as Page 2 of Every Bill)", content)
+        # 4. PDF Layout, Signature / Stamp, UPI QR & Footer
+        pdf_card = SectionCard("PDF Voucher Layout, Signature, UPI QR & Footer", content)
+        pdf_split = QtWidgets.QHBoxLayout()
+        pdf_split.setSpacing(20)
+
+        pdf_form = QtWidgets.QFormLayout()
+        pdf_form.setSpacing(9)
+        self.pdf_layout_combo = NoWheelComboBox(self)
+        self.pdf_layout_combo.addItem("Classic Layout (Booking Voucher)", "classic")
+        self.pdf_layout_combo.addItem("Modern Layout", "modern")
+
+        self.footer_text_edit = QtWidgets.QPlainTextEdit(self)
+        self.footer_text_edit.setPlaceholderText("e.g. E. & O.E.\nBank: HDFC Bank, A/c: 1234567890, IFSC: HDFC0001234")
+        self.footer_text_edit.setMaximumHeight(64)
+
+        self.upi_id_edit = QtWidgets.QLineEdit(self)
+        self.upi_id_edit.setPlaceholderText("Optional UPI ID for balance QR (e.g. hotel@okicici)")
+        self.upi_payee_edit = QtWidgets.QLineEdit(self)
+        self.upi_payee_edit.setPlaceholderText("Payee Name (defaults to Hotel Name)")
+
+        pdf_form.addRow("PDF Layout Mode", self.pdf_layout_combo)
+        pdf_form.addRow("Footer / Bank Details", self.footer_text_edit)
+        pdf_form.addRow("UPI ID (for QR)", self.upi_id_edit)
+        pdf_form.addRow("UPI Payee Name", self.upi_payee_edit)
+
+        sig_box = QtWidgets.QVBoxLayout()
+        sig_box.setSpacing(8)
+        sig_lbl = QtWidgets.QLabel("Manager Signature / Stamp (Optional)", self)
+        sig_lbl.setProperty("fieldLabel", True)
+        self.sig_preview = QtWidgets.QLabel("No Signature / Stamp", self)
+        self.sig_preview.setFixedSize(210, 95)
+        self.sig_preview.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.sig_preview.setStyleSheet(
+            "background: #F8FAFC; border: 1.5px dashed #CBD5E1; border-radius: 8px; color: #64748B;"
+        )
+        sig_btns = QtWidgets.QHBoxLayout()
+        up_sig_btn = QtWidgets.QPushButton("Upload Signature...", self)
+        up_sig_btn.clicked.connect(self._on_upload_signature)
+        clr_sig_btn = QtWidgets.QPushButton("Remove", self)
+        clr_sig_btn.setProperty("variant", "danger")
+        clr_sig_btn.clicked.connect(self._on_clear_signature)
+        sig_btns.addWidget(up_sig_btn)
+        sig_btns.addWidget(clr_sig_btn)
+        sig_box.addWidget(sig_lbl)
+        sig_box.addWidget(self.sig_preview)
+        sig_box.addLayout(sig_btns)
+        sig_box.addStretch(1)
+
+        pdf_split.addLayout(pdf_form, 2)
+        pdf_split.addLayout(sig_box, 1)
+        pdf_card.main_layout.addLayout(pdf_split)
+        layout.addWidget(pdf_card)
+
+        # 5. Terms & Policy (Page 2+ of PDF)
+        terms_card = SectionCard("Terms & Policy (Printed as Page 2+ of Every Bill)", content)
+        terms_hint = QtWidgets.QLabel(
+            "Markup supported: lines ending with ':' or wrapped in **...** render as bold headings; "
+            "lines starting with '- ' or '• ' render as bullets; **bold** works inline.",
+            self,
+        )
+        terms_hint.setWordWrap(True)
+        terms_hint.setProperty("mutedLabel", True)
+        terms_card.main_layout.addWidget(terms_hint)
         self.terms_edit = QtWidgets.QPlainTextEdit(self)
         self.terms_edit.setMinimumHeight(170)
         self.terms_edit.setPlaceholderText("Enter hotel terms, check-in/out rules, and cancellation policy...")
@@ -343,6 +407,44 @@ class SettingsPage(QtWidgets.QWidget):
         self._logo_filename = ""
         self._refresh_logo_preview()
 
+    def _refresh_signature_preview(self) -> None:
+        if self._signature_data:
+            pix = QtGui.QPixmap()
+            if pix.loadFromData(self._signature_data):
+                scaled = pix.scaled(
+                    self.sig_preview.size() - QtCore.QSize(12, 12),
+                    QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                    QtCore.Qt.TransformationMode.SmoothTransformation,
+                )
+                self.sig_preview.setPixmap(scaled)
+                return
+        self.sig_preview.setPixmap(QtGui.QPixmap())
+        self.sig_preview.setText("No Signature / Stamp")
+
+    def _on_upload_signature(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Select Manager Signature / Stamp Image",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp)",
+        )
+        if not path:
+            return
+        p = Path(path)
+        data = p.read_bytes()
+        pix = QtGui.QPixmap()
+        if not pix.loadFromData(data):
+            show_error(self, "Invalid Image", "The selected file could not be loaded as an image.")
+            return
+        self._signature_data = data
+        self._signature_filename = p.name
+        self._refresh_signature_preview()
+
+    def _on_clear_signature(self) -> None:
+        self._signature_data = None
+        self._signature_filename = ""
+        self._refresh_signature_preview()
+
     def _add_room_type_row(self, name: str, rate: float, hsn: str) -> None:
         row = self.room_types_table.rowCount()
         self.room_types_table.insertRow(row)
@@ -409,6 +511,16 @@ class SettingsPage(QtWidgets.QWidget):
 
         self.terms_edit.setPlainText(s.get("terms_policy", ""))
 
+        layout_mode = str(s.get("pdf_layout", "classic")).strip().lower()
+        idx = self.pdf_layout_combo.findData(layout_mode)
+        self.pdf_layout_combo.setCurrentIndex(max(0, idx))
+        self.footer_text_edit.setPlainText(s.get("footer_text", "E. & O.E."))
+        self.upi_id_edit.setText(s.get("upi_id", ""))
+        self.upi_payee_edit.setText(s.get("upi_payee_name", ""))
+        self._signature_data = s.get("signature_data")
+        self._signature_filename = s.get("signature_filename", "")
+        self._refresh_signature_preview()
+
         self.room_types_table.setRowCount(0)
         for rt in self.db.list_room_types():
             self._add_room_type_row(rt["name"], float(rt["default_rate"]), rt["hsn_code"])
@@ -453,6 +565,12 @@ class SettingsPage(QtWidgets.QWidget):
             "default_checkin_time": self.checkin_time_edit.time().toString("hh:mm AP"),
             "default_checkout_time": self.checkout_time_edit.time().toString("hh:mm AP"),
             "terms_policy": self.terms_edit.toPlainText(),
+            "pdf_layout": self.pdf_layout_combo.currentData() or "classic",
+            "footer_text": self.footer_text_edit.toPlainText().strip() or "E. & O.E.",
+            "signature_data": self._signature_data,
+            "signature_filename": self._signature_filename,
+            "upi_id": self.upi_id_edit.text().strip(),
+            "upi_payee_name": self.upi_payee_edit.text().strip(),
         }
 
         room_types: list[dict[str, Any]] = []

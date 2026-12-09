@@ -1,0 +1,60 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run automated tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          pytest -v
+
+      - name: Build single-file Windows EXE with PyInstaller
+        run: |
+          pyinstaller --noconfirm --clean --onefile --windowed --name HotelBilling ^
+            --hidden-import PySide6.QtPdf ^
+            --hidden-import PySide6.QtPrintSupport ^
+            --hidden-import PIL._tkinter_finder ^
+            --collect-all reportlab ^
+            main.py
+        shell: cmd
+
+      - name: Verify HotelBilling.exe exists
+        run: |
+          if not exist "dist\HotelBilling.exe" exit /b 1
+          dir dist
+        shell: cmd
+
+      - name: Upload HotelBilling.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HotelBilling-Windows-EXE
+          path: dist/HotelBilling.exe
+          retention-days: 30

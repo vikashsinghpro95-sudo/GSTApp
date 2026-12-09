@@ -1,0 +1,129 @@
+"""Offscreen PySide6 UI tests for MainWindow, Bill Editor, autofill, and navigation."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6 import QtCore, QtWidgets
+
+from app.db import Database
+from app.ui.main_window import MainWindow
+from app.ui.theme import apply_app_theme
+
+
+def _get_app() -> QtWidgets.QApplication:
+    app = QtWidgets.QApplication.instance()
+    if app is None:
+        app = QtWidgets.QApplication([])
+        apply_app_theme(app)
+    return app
+
+
+def test_bill_editor_calculations_autofill_and_duplicate(tmp_path: Path) -> None:
+    app = _get_app()
+    db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+
+    # Seed a saved customer for autofill test
+    cid = db.save_customer(
+        {
+            "name": "Suresh Patel",
+            "company": "Patel Industries",
+            "gstin": "24AAAAA0000A1Z5",
+            "contact": "9825012345",
+            "email": "suresh@patel.example",
+        }
+    )
+
+    win = MainWindow(db)
+    win.open_new_bill()
+    ed = win.bill_editor_page
+
+    # Empty payments shows "No Payment Received..."
+    assert not ed.no_payment_lbl.isHidden()
+
+    # Simulate typing in Contact to trigger autofill suggestions
+    ed.guest_contact_edit.setFocus()
+    ed.guest_contact_edit.setText("98250")
+    ed.guest_contact_edit.textEdited.emit("98250")
+    completer = ed.guest_contact_edit.completer()
+    assert completer is not None
+    assert completer.model().rowCount() == 1
+
+    # Simulate selecting the customer suggestion
+    ed._apply_autofill_customer(db.get_customer(cid))
+    assert ed.guest_name_edit.text() == "Suresh Patel"
+    assert ed.guest_company_edit.text() == "Patel Industries"
+    assert ed.guest_gstin_edit.text() == "24AAAAA0000A1Z5"
+    assert ed.guest_email_edit.text() == "suresh@patel.example"
+
+    # Change room type on row 0 to Deluxe Room (3500) and set 2 days + extra bed 500
+    room_combo = ed.room_table.cellWidget(0, 0)
+    assert isinstance(room_combo, QtWidgets.QComboBox)
+    room_combo.setCurrentText("Deluxe Room")
+
+    ci_edit = ed.room_table.cellWidget(0, 2)
+    co_edit = ed.room_table.cellWidget(0, 3)
+    assert isinstance(ci_edit, QtWidgets.QDateTimeEdit)
+    assert isinstance(co_edit, QtWidgets.QDateTimeEdit)
+    ci_edit.setDateTime(QtCore.QDateTime(QtCore.QDate(2026, 12, 9), QtCore.QTime(12, 0)))
+    co_edit.setDateTime(QtCore.QDateTime(QtCore.QDate(2026, 12, 11), QtCore.QTime(10, 0)))
+
+    days_spin = ed.room_table.cellWidget(0, 4)
+    assert isinstance(days_spin, QtWidgets.QDoubleSpinBox)
+    assert days_spin.value() == 2.0
+
+    bed_amt_spin = ed.room_table.cellWidget(0, 8)
+    bed_qty_spin = ed.room_table.cellWidget(0, 7)
+    assert isinstance(bed_amt_spin, QtWidgets.QDoubleSpinBox)
+    assert isinstance(bed_qty_spin, QtWidgets.QSpinBox)
+    bed_amt_spin.setValue(500.0)
+    assert bed_qty_spin.value() == 1
+
+    assert ed.grand_total_lbl.text() == "Rs. 7,875.00"
+    assert ed.amount_words_lbl.text() == "Rupees Seven Thousand Eight Hundred Seventy Five Only"
+
+    # Add a payment and check balance updates
+    ed._add_payment_row()
+    assert ed.no_payment_lbl.isHidden()
+    amt_spin = ed.payment_table.cellWidget(0, 2)
+    assert isinstance(amt_spin, QtWidgets.QDoubleSpinBox)
+    amt_spin.setValue(2875.0)
+    assert ed.balance_due_lbl.text() == "Rs. 5,000.00"
+
+    # Toggle GST off and verify totals recalculate immediately
+    ed.gst_enabled_chk.setChecked(False)
+    assert ed.grand_total_lbl.text() == "Rs. 7,500.00"
+    assert ed.balance_due_lbl.text() == "Rs. 4,625.00"
+    ed.gst_enabled_chk.setChecked(True)
+
+    # Save bill
+    saved_id = ed.save_bill()
+    assert saved_id is not None
+    assert not ed.is_dirty()
+
+    # Load existing bill back into editor (tests line_data QDateTime loading)
+    win.open_new_bill()
+    win.open_edit_bill(saved_id)
+    assert ed.current_bill_id() == saved_id
+    assert ed.grand_total_lbl.text() == "Rs. 7,875.00"
+    assert ed.balance_due_lbl.text() == "Rs. 5,000.00"
+
+    # Duplicate bill into new draft with cleared payments and next invoice no
+    win.open_duplicate_bill(saved_id)
+    assert ed.current_bill_id() is None
+    assert ed.invoice_no_edit.text() == "037-00002"
+    assert ed.guest_name_edit.text() == "Suresh Patel"
+    assert ed.payment_table.rowCount() == 0
+    assert not ed.no_payment_lbl.isHidden()
+    assert ed.balance_due_lbl.text() == "Rs. 7,875.00"
+
+    # Verify Bills List and Dashboard populated cleanly
+    win._switch_page(win.PAGE_BILLS_LIST)
+    assert win.bills_list_page.table.rowCount() == 1
+    win._switch_page(win.PAGE_DASHBOARD)
+    win._switch_page(win.PAGE_CUSTOMERS)
+    assert win.customers_page.table.rowCount() == 1
+    win._switch_page(win.PAGE_SETTINGS)
+
+    app.processEvents()
+    win.close()

@@ -1,0 +1,155 @@
+"""Tests for 2-page ReportLab PDF generation and Excel/CSV export."""
+
+from __future__ import annotations
+
+import csv
+from io import BytesIO
+from pathlib import Path
+
+from openpyxl import load_workbook
+from PIL import Image
+from PySide6 import QtCore, QtPdf, QtWidgets
+
+from app.db import Database
+from app.exporter import export_bills_to_csv, export_bills_to_excel
+from app.pdf_generator import generate_booking_voucher_pdf
+
+
+def _sample_logo_bytes() -> bytes:
+    img = Image.new("RGBA", (180, 90), (30, 58, 95, 255))
+    bio = BytesIO()
+    img.save(bio, format="PNG")
+    return bio.getvalue()
+
+
+def test_pdf_generation_with_and_without_payments(tmp_path: Path) -> None:
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    assert app is not None
+
+    db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+    settings = db.get_settings()
+    settings["hotel_name"] = "Grand Heritage & Spa"
+    settings["address"] = "12 MG Road, Mumbai 400001"
+    settings["phones"] = "+91 98765 43210, 022-22223333"
+    settings["email"] = "desk@grandheritage.example"
+    settings["website"] = "www.grandheritage.example"
+    settings["gstin"] = "27AABCU9603R1ZM"
+    settings["logo_data"] = _sample_logo_bytes()
+    settings["terms_policy"] = "1. Check-in 12:00 PM & Check-out 10:00 AM.\n2. Valid ID <Required>."
+    db.save_settings(settings)
+
+    bill_id = db.save_bill(
+        {
+            "invoice_no": "037-00813",
+            "register_no": "R-55",
+            "bill_date": "2026-12-09",
+            "guest_name": "Vikram & Priya Mehta",
+            "guest_gstin": "27XYZDE1234F1Z2",
+            "guest_company": "Mehta Travels",
+            "guest_contact": "9988776655",
+            "guest_email": "vikram@mehta.example",
+            "arrival_date": "2026-12-09",
+            "departure_date": "2026-12-12",
+            "total_persons": 3,
+            "meal_plan": "MAP (Room + Breakfast + Dinner)",
+            "notes": "Airport pickup & extra pillows requested",
+            "gst_enabled": True,
+            "cgst_rate": 2.5,
+            "sgst_rate": 2.5,
+            "room_lines": [
+                {
+                    "room_type": "Super Deluxe Room",
+                    "hsn_code": "9963",
+                    "checkin_datetime": "2026-12-09 12:00",
+                    "checkout_datetime": "2026-12-12 10:00",
+                    "days": 3,
+                    "rate": 4500.0,
+                    "extra_bed_qty": 1,
+                    "extra_bed_amount": 1500.0,
+                },
+                {
+                    "room_type": "Standard Room",
+                    "hsn_code": "9963",
+                    "checkin_datetime": "2026-12-09 12:00",
+                    "checkout_datetime": "2026-12-12 10:00",
+                    "days": 3,
+                    "rate": 4000.0,
+                    "extra_bed_qty": 0,
+                    "extra_bed_amount": 0.0,
+                },
+            ],
+            "payments": [],
+        }
+    )
+
+    bill = db.get_bill(bill_id)
+    assert bill is not None
+    assert bill["grand_total"] == 28350.0
+
+    pdf_no_pay = tmp_path / "voucher_no_payment.pdf"
+    generate_booking_voucher_pdf(bill, db.get_settings(), pdf_no_pay)
+    assert pdf_no_pay.exists() and pdf_no_pay.stat().st_size > 2000
+
+    doc = QtPdf.QPdfDocument()
+    assert doc.load(str(pdf_no_pay)) == QtPdf.QPdfDocument.Error.None_
+    assert doc.pageCount() == 2
+
+    # Check rendered pages are crisp non-null images
+    for p_idx in range(2):
+        img = doc.render(p_idx, QtCore.QSize(595, 842))
+        assert not img.isNull()
+
+    # Now add payments and verify PDF with payments
+    bill["payments"] = [
+        {"payment_date": "2026-12-09", "payment_type": "UPI", "amount": 10000.0},
+        {"payment_date": "2026-12-10", "payment_type": "Card", "amount": 8350.0},
+    ]
+    pdf_with_pay = tmp_path / "voucher_with_payment.pdf"
+    generate_booking_voucher_pdf(bill, db.get_settings(), pdf_with_pay)
+    assert doc.load(str(pdf_with_pay)) == QtPdf.QPdfDocument.Error.None_
+    assert doc.pageCount() == 2
+
+
+def test_excel_and_csv_export(tmp_path: Path) -> None:
+    db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+    db.save_bill(
+        {
+            "invoice_no": "037-00001",
+            "register_no": "R1",
+            "bill_date": "2026-12-09",
+            "guest_name": "Anita Desai",
+            "arrival_date": "2026-12-09",
+            "departure_date": "2026-12-10",
+            "room_lines": [
+                {
+                    "room_type": "Standard Room",
+                    "hsn_code": "9963",
+                    "checkin_datetime": "2026-12-09 12:00",
+                    "checkout_datetime": "2026-12-10 10:00",
+                    "days": 1,
+                    "rate": 2500.0,
+                    "extra_bed_qty": 0,
+                    "extra_bed_amount": 0.0,
+                }
+            ],
+            "payments": [{"payment_date": "2026-12-09", "payment_type": "Cash", "amount": 1000.0}],
+        }
+    )
+
+    bills = db.list_bills()
+    xlsx_path = export_bills_to_excel(bills, tmp_path / "bills.xlsx")
+    wb = load_workbook(xlsx_path)
+    ws = wb.active
+    assert ws["A1"].value == "Invoice No"
+    assert ws["A2"].value == "037-00001"
+    assert ws["D2"].value == "Anita Desai"
+    assert ws["R2"].value == 2625.0
+    assert ws["T2"].value == 1625.0
+    assert ws["A3"].value == "TOTAL"
+
+    csv_path = export_bills_to_csv(bills, tmp_path / "bills.csv")
+    with csv_path.open("r", encoding="utf-8-sig") as fh:
+        rows = list(csv.reader(fh))
+    assert rows[0][0] == "Invoice No"
+    assert rows[1][0] == "037-00001"
+    assert rows[1][3] == "Anita Desai"

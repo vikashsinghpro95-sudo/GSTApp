@@ -1,0 +1,533 @@
+"""Hotel setup, tax/invoice config, room types, meal plans, terms, and backup management."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from app.db import Database, InvalidBackupError
+from app.ui.widgets import (
+    NoWheelDoubleSpinBox,
+    NoWheelSpinBox,
+    SectionCard,
+    confirm_action,
+    show_error,
+    show_info,
+)
+from app.utils import format_invoice_number, parse_time_12h
+
+
+class SettingsPage(QtWidgets.QWidget):
+    """Settings screen for hotel configuration and database backups."""
+
+    settings_saved = QtCore.Signal()
+    database_restored = QtCore.Signal()
+
+    def __init__(self, db: Database, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.db = db
+        self._logo_data: bytes | None = None
+        self._logo_filename: str = ""
+        self._build_ui()
+        self.refresh()
+
+    def _build_ui(self) -> None:
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # Sticky Top Header Bar
+        top_bar = QtWidgets.QFrame(self)
+        top_bar.setObjectName("TopBar")
+        top_layout = QtWidgets.QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(24, 14, 24, 14)
+
+        title_box = QtWidgets.QVBoxLayout()
+        title_box.setSpacing(2)
+        title = QtWidgets.QLabel("Settings & Hotel Setup", self)
+        title.setProperty("pageTitle", True)
+        subtitle = QtWidgets.QLabel(
+            "Configure hotel profile, GST & invoice numbering, room types, meal plans, terms, and backups.",
+            self,
+        )
+        subtitle.setProperty("pageSubtitle", True)
+        title_box.addWidget(title)
+        title_box.addWidget(subtitle)
+        top_layout.addLayout(title_box)
+        top_layout.addStretch(1)
+
+        self.save_btn = QtWidgets.QPushButton("Save Settings", self)
+        self.save_btn.setProperty("variant", "primary")
+        self.save_btn.setMinimumWidth(140)
+        self.save_btn.clicked.connect(self._on_save)
+        top_layout.addWidget(self.save_btn)
+        outer.addWidget(top_bar)
+
+        # Scrollable Content
+        scroll = QtWidgets.QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        content = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(content)
+        layout.setContentsMargins(24, 18, 24, 24)
+        layout.setSpacing(16)
+
+        # 1. Hotel Profile & Logo
+        profile_card = SectionCard("Hotel Profile & Branding", content)
+        prof_split = QtWidgets.QHBoxLayout()
+        prof_split.setSpacing(20)
+
+        form_left = QtWidgets.QFormLayout()
+        form_left.setSpacing(10)
+        self.hotel_name_edit = QtWidgets.QLineEdit(self)
+        self.hotel_name_edit.setPlaceholderText("e.g. Grand Heritage Hotel")
+        self.address_edit = QtWidgets.QPlainTextEdit(self)
+        self.address_edit.setPlaceholderText("Full hotel street address, city, state, PIN")
+        self.address_edit.setMaximumHeight(68)
+        self.phones_edit = QtWidgets.QLineEdit(self)
+        self.phones_edit.setPlaceholderText("e.g. +91 98765 43210, 022-23456789")
+        self.email_edit = QtWidgets.QLineEdit(self)
+        self.email_edit.setPlaceholderText("reservations@hotel.com")
+        self.website_edit = QtWidgets.QLineEdit(self)
+        self.website_edit.setPlaceholderText("www.yourhotel.com")
+
+        form_left.addRow("Hotel Name *", self.hotel_name_edit)
+        form_left.addRow("Address", self.address_edit)
+        form_left.addRow("Phone Numbers", self.phones_edit)
+        form_left.addRow("Email", self.email_edit)
+        form_left.addRow("Website", self.website_edit)
+
+        logo_box = QtWidgets.QVBoxLayout()
+        logo_box.setSpacing(8)
+        logo_lbl = QtWidgets.QLabel("Hotel Logo (Shown on Booking Voucher)", self)
+        logo_lbl.setProperty("fieldLabel", True)
+        self.logo_preview = QtWidgets.QLabel("No Logo Uploaded", self)
+        self.logo_preview.setFixedSize(210, 125)
+        self.logo_preview.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.logo_preview.setStyleSheet(
+            "background: #F8FAFC; border: 1.5px dashed #CBD5E1; border-radius: 8px; color: #64748B;"
+        )
+
+        logo_btns = QtWidgets.QHBoxLayout()
+        upload_logo_btn = QtWidgets.QPushButton("Upload Logo...", self)
+        upload_logo_btn.clicked.connect(self._on_upload_logo)
+        clear_logo_btn = QtWidgets.QPushButton("Remove", self)
+        clear_logo_btn.setProperty("variant", "danger")
+        clear_logo_btn.clicked.connect(self._on_clear_logo)
+        logo_btns.addWidget(upload_logo_btn)
+        logo_btns.addWidget(clear_logo_btn)
+
+        logo_box.addWidget(logo_lbl)
+        logo_box.addWidget(self.logo_preview)
+        logo_box.addLayout(logo_btns)
+        logo_box.addStretch(1)
+
+        prof_split.addLayout(form_left, 2)
+        prof_split.addLayout(logo_box, 1)
+        profile_card.main_layout.addLayout(prof_split)
+        layout.addWidget(profile_card)
+
+        # 2. Tax, GST, Invoice Numbering & Check-in/Check-out Times
+        tax_card = SectionCard("Tax, Invoice Numbering & Default Timings", content)
+        tax_grid = QtWidgets.QGridLayout()
+        tax_grid.setSpacing(12)
+
+        self.gstin_edit = QtWidgets.QLineEdit(self)
+        self.gstin_edit.setPlaceholderText("e.g. 27ABCDE1234F1Z5")
+        self.hsn_edit = QtWidgets.QLineEdit(self)
+        self.hsn_edit.setPlaceholderText("9963")
+
+        self.gst_toggle = QtWidgets.QCheckBox("Enable GST Calculation on New Bills", self)
+        self.gst_toggle.toggled.connect(self._on_gst_toggled)
+
+        self.cgst_spin = NoWheelDoubleSpinBox(self)
+        self.cgst_spin.setRange(0.0, 50.0)
+        self.cgst_spin.setDecimals(2)
+        self.cgst_spin.setSuffix(" %")
+
+        self.sgst_spin = NoWheelDoubleSpinBox(self)
+        self.sgst_spin.setRange(0.0, 50.0)
+        self.sgst_spin.setDecimals(2)
+        self.sgst_spin.setSuffix(" %")
+
+        self.prefix_edit = QtWidgets.QLineEdit(self)
+        self.prefix_edit.setPlaceholderText("037-")
+        self.prefix_edit.textChanged.connect(self._update_invoice_preview)
+
+        self.next_num_spin = NoWheelSpinBox(self)
+        self.next_num_spin.setRange(1, 9_999_999)
+        self.next_num_spin.valueChanged.connect(self._update_invoice_preview)
+
+        self.padding_spin = NoWheelSpinBox(self)
+        self.padding_spin.setRange(1, 10)
+        self.padding_spin.valueChanged.connect(self._update_invoice_preview)
+
+        self.invoice_preview_lbl = QtWidgets.QLabel("", self)
+        self.invoice_preview_lbl.setProperty("badge", "info")
+        self.invoice_preview_lbl.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed
+        )
+
+        self.checkin_time_edit = QtWidgets.QTimeEdit(self)
+        self.checkin_time_edit.setDisplayFormat("hh:mm AP")
+        self.checkout_time_edit = QtWidgets.QTimeEdit(self)
+        self.checkout_time_edit.setDisplayFormat("hh:mm AP")
+
+        tax_grid.addWidget(QtWidgets.QLabel("Hotel GSTIN"), 0, 0)
+        tax_grid.addWidget(self.gstin_edit, 0, 1)
+        tax_grid.addWidget(QtWidgets.QLabel("Default HSN / SAC"), 0, 2)
+        tax_grid.addWidget(self.hsn_edit, 0, 3)
+
+        tax_grid.addWidget(self.gst_toggle, 1, 0, 1, 2)
+        tax_grid.addWidget(QtWidgets.QLabel("CGST Rate"), 1, 2)
+        tax_grid.addWidget(self.cgst_spin, 1, 3)
+        tax_grid.addWidget(QtWidgets.QLabel("SGST Rate"), 1, 4)
+        tax_grid.addWidget(self.sgst_spin, 1, 5)
+
+        tax_grid.addWidget(QtWidgets.QLabel("Invoice Prefix"), 2, 0)
+        tax_grid.addWidget(self.prefix_edit, 2, 1)
+        tax_grid.addWidget(QtWidgets.QLabel("Next Invoice Number"), 2, 2)
+        tax_grid.addWidget(self.next_num_spin, 2, 3)
+        tax_grid.addWidget(QtWidgets.QLabel("Digits Padding"), 2, 4)
+        tax_grid.addWidget(self.padding_spin, 2, 5)
+
+        tax_grid.addWidget(QtWidgets.QLabel("Next Invoice Preview"), 3, 0)
+        tax_grid.addWidget(self.invoice_preview_lbl, 3, 1)
+        tax_grid.addWidget(QtWidgets.QLabel("Default Check-In Time"), 3, 2)
+        tax_grid.addWidget(self.checkin_time_edit, 3, 3)
+        tax_grid.addWidget(QtWidgets.QLabel("Default Check-Out Time"), 3, 4)
+        tax_grid.addWidget(self.checkout_time_edit, 3, 5)
+
+        tax_card.main_layout.addLayout(tax_grid)
+        layout.addWidget(tax_card)
+
+        # 3. Room Types & Meal Plans Master (Side-by-side)
+        masters_row = QtWidgets.QHBoxLayout()
+        masters_row.setSpacing(14)
+
+        room_card = SectionCard("Room Types Master", content)
+        room_toolbar = QtWidgets.QHBoxLayout()
+        add_room_btn = QtWidgets.QPushButton("+ Add Room Type", self)
+        add_room_btn.clicked.connect(lambda: self._add_room_type_row("", 0.0, self.hsn_edit.text().strip() or "9963"))
+        del_room_btn = QtWidgets.QPushButton("Remove Selected", self)
+        del_room_btn.setProperty("variant", "danger")
+        del_room_btn.clicked.connect(self._remove_selected_room_type)
+        room_toolbar.addWidget(add_room_btn)
+        room_toolbar.addWidget(del_room_btn)
+        room_toolbar.addStretch(1)
+        room_card.main_layout.addLayout(room_toolbar)
+
+        self.room_types_table = QtWidgets.QTableWidget(0, 3, self)
+        self.room_types_table.setHorizontalHeaderLabels(["Room Type Name", "Default Rate (Rs.)", "HSN / SAC"])
+        self.room_types_table.verticalHeader().setVisible(False)
+        self.room_types_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.room_types_table.setMinimumHeight(180)
+        rhdr = self.room_types_table.horizontalHeader()
+        rhdr.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        rhdr.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        rhdr.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        room_card.main_layout.addWidget(self.room_types_table)
+
+        meal_card = SectionCard("Meal Plan Options", content)
+        meal_toolbar = QtWidgets.QHBoxLayout()
+        add_meal_btn = QtWidgets.QPushButton("+ Add Meal Plan", self)
+        add_meal_btn.clicked.connect(lambda: self._add_meal_plan_row(""))
+        del_meal_btn = QtWidgets.QPushButton("Remove Selected", self)
+        del_meal_btn.setProperty("variant", "danger")
+        del_meal_btn.clicked.connect(self._remove_selected_meal_plan)
+        meal_toolbar.addWidget(add_meal_btn)
+        meal_toolbar.addWidget(del_meal_btn)
+        meal_toolbar.addStretch(1)
+        meal_card.main_layout.addLayout(meal_toolbar)
+
+        self.meal_plans_table = QtWidgets.QTableWidget(0, 1, self)
+        self.meal_plans_table.setHorizontalHeaderLabels(["Meal Plan Option"])
+        self.meal_plans_table.verticalHeader().setVisible(False)
+        self.meal_plans_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.meal_plans_table.setMinimumHeight(180)
+        self.meal_plans_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+        meal_card.main_layout.addWidget(self.meal_plans_table)
+
+        masters_row.addWidget(room_card, 3)
+        masters_row.addWidget(meal_card, 2)
+        layout.addLayout(masters_row)
+
+        # 4. Terms & Policy (Page 2 of PDF)
+        terms_card = SectionCard("Terms & Policy (Printed as Page 2 of Every Bill)", content)
+        self.terms_edit = QtWidgets.QPlainTextEdit(self)
+        self.terms_edit.setMinimumHeight(170)
+        self.terms_edit.setPlaceholderText("Enter hotel terms, check-in/out rules, and cancellation policy...")
+        terms_card.main_layout.addWidget(self.terms_edit)
+        layout.addWidget(terms_card)
+
+        # 5. Database Storage & Backups
+        backup_card = SectionCard("Database Storage & Backups", content)
+        self.db_info_lbl = QtWidgets.QLabel("", self)
+        self.db_info_lbl.setWordWrap(True)
+        self.db_info_lbl.setProperty("mutedLabel", True)
+        backup_card.main_layout.addWidget(self.db_info_lbl)
+
+        backup_btns = QtWidgets.QHBoxLayout()
+        export_btn = QtWidgets.QPushButton("Export Backup (.db)...", self)
+        export_btn.clicked.connect(self._on_export_backup)
+        import_btn = QtWidgets.QPushButton("Import Backup (.db)...", self)
+        import_btn.setProperty("variant", "danger")
+        import_btn.clicked.connect(self._on_import_backup)
+        now_btn = QtWidgets.QPushButton("Create Backup Now", self)
+        now_btn.clicked.connect(self._on_backup_now)
+        open_dir_btn = QtWidgets.QPushButton("Open Backups Folder", self)
+        open_dir_btn.clicked.connect(
+            lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(self.db.backups_dir)))
+        )
+
+        backup_btns.addWidget(export_btn)
+        backup_btns.addWidget(import_btn)
+        backup_btns.addWidget(now_btn)
+        backup_btns.addWidget(open_dir_btn)
+        backup_btns.addStretch(1)
+        backup_card.main_layout.addLayout(backup_btns)
+        layout.addWidget(backup_card)
+
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
+
+    def _on_gst_toggled(self, checked: bool) -> None:
+        self.cgst_spin.setEnabled(checked)
+        self.sgst_spin.setEnabled(checked)
+
+    def _update_invoice_preview(self) -> None:
+        preview = format_invoice_number(
+            self.prefix_edit.text(),
+            self.next_num_spin.value(),
+            self.padding_spin.value(),
+        )
+        self.invoice_preview_lbl.setText(f"Preview: {preview}")
+
+    def _refresh_logo_preview(self) -> None:
+        if self._logo_data:
+            pix = QtGui.QPixmap()
+            if pix.loadFromData(self._logo_data):
+                scaled = pix.scaled(
+                    self.logo_preview.size() - QtCore.QSize(12, 12),
+                    QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                    QtCore.Qt.TransformationMode.SmoothTransformation,
+                )
+                self.logo_preview.setPixmap(scaled)
+                return
+        self.logo_preview.setPixmap(QtGui.QPixmap())
+        self.logo_preview.setText("No Logo Uploaded")
+
+    def _on_upload_logo(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Select Hotel Logo",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp)",
+        )
+        if not path:
+            return
+        p = Path(path)
+        data = p.read_bytes()
+        pix = QtGui.QPixmap()
+        if not pix.loadFromData(data):
+            show_error(self, "Invalid Image", "The selected file could not be loaded as an image.")
+            return
+        self._logo_data = data
+        self._logo_filename = p.name
+        self._refresh_logo_preview()
+
+    def _on_clear_logo(self) -> None:
+        self._logo_data = None
+        self._logo_filename = ""
+        self._refresh_logo_preview()
+
+    def _add_room_type_row(self, name: str, rate: float, hsn: str) -> None:
+        row = self.room_types_table.rowCount()
+        self.room_types_table.insertRow(row)
+
+        name_item = QtWidgets.QTableWidgetItem(name)
+        rate_spin = NoWheelDoubleSpinBox(self)
+        rate_spin.setRange(0.0, 9_999_999.99)
+        rate_spin.setDecimals(2)
+        rate_spin.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
+        rate_spin.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
+        rate_spin.setValue(float(rate))
+
+        hsn_item = QtWidgets.QTableWidgetItem(hsn)
+        hsn_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+
+        self.room_types_table.setItem(row, 0, name_item)
+        self.room_types_table.setCellWidget(row, 1, rate_spin)
+        self.room_types_table.setItem(row, 2, hsn_item)
+
+    def _remove_selected_room_type(self) -> None:
+        rows = sorted({idx.row() for idx in self.room_types_table.selectedIndexes()}, reverse=True)
+        for r in rows:
+            self.room_types_table.removeRow(r)
+
+    def _add_meal_plan_row(self, name: str) -> None:
+        row = self.meal_plans_table.rowCount()
+        self.meal_plans_table.insertRow(row)
+        self.meal_plans_table.setItem(row, 0, QtWidgets.QTableWidgetItem(name))
+
+    def _remove_selected_meal_plan(self) -> None:
+        rows = sorted({idx.row() for idx in self.meal_plans_table.selectedIndexes()}, reverse=True)
+        for r in rows:
+            self.meal_plans_table.removeRow(r)
+
+    def refresh(self) -> None:
+        s = self.db.get_settings()
+        self.hotel_name_edit.setText(s.get("hotel_name", ""))
+        self._logo_data = s.get("logo_data")
+        self._logo_filename = s.get("logo_filename", "")
+        self._refresh_logo_preview()
+
+        self.address_edit.setPlainText(s.get("address", ""))
+        self.phones_edit.setText(s.get("phones", ""))
+        self.email_edit.setText(s.get("email", ""))
+        self.website_edit.setText(s.get("website", ""))
+        self.gstin_edit.setText(s.get("gstin", ""))
+        self.hsn_edit.setText(s.get("hsn_code", "9963"))
+
+        gst_on = bool(s.get("gst_enabled", 1))
+        self.gst_toggle.setChecked(gst_on)
+        self.cgst_spin.setValue(float(s.get("cgst_rate", 2.5)))
+        self.sgst_spin.setValue(float(s.get("sgst_rate", 2.5)))
+        self._on_gst_toggled(gst_on)
+
+        self.prefix_edit.setText(s.get("invoice_prefix", "037-"))
+        self.next_num_spin.setValue(int(s.get("next_invoice_number", 1)))
+        self.padding_spin.setValue(int(s.get("invoice_padding", 5)))
+        self._update_invoice_preview()
+
+        ci_h, ci_m = parse_time_12h(s.get("default_checkin_time", "12:00 PM"))
+        co_h, co_m = parse_time_12h(s.get("default_checkout_time", "10:00 AM"))
+        self.checkin_time_edit.setTime(QtCore.QTime(ci_h, ci_m))
+        self.checkout_time_edit.setTime(QtCore.QTime(co_h, co_m))
+
+        self.terms_edit.setPlainText(s.get("terms_policy", ""))
+
+        self.room_types_table.setRowCount(0)
+        for rt in self.db.list_room_types():
+            self._add_room_type_row(rt["name"], float(rt["default_rate"]), rt["hsn_code"])
+
+        self.meal_plans_table.setRowCount(0)
+        for mp in self.db.list_meal_plans():
+            self._add_meal_plan_row(mp["name"])
+
+        self._refresh_backup_info()
+
+    def _refresh_backup_info(self) -> None:
+        backups = self.db.list_backups()
+        latest = backups[0].name if backups else "None yet"
+        self.db_info_lbl.setText(
+            f"Database File: {self.db.db_path}\n"
+            f"Auto-Backups Folder: {self.db.backups_dir}  |  Stored Backups: {len(backups)} (Latest: {latest})"
+        )
+
+    def _on_save(self) -> None:
+        hotel_name = self.hotel_name_edit.text().strip()
+        if not hotel_name:
+            show_error(self, "Validation Error", "Hotel Name cannot be empty.")
+            self.hotel_name_edit.setFocus()
+            return
+
+        settings_payload = {
+            "hotel_name": hotel_name,
+            "logo_data": self._logo_data,
+            "logo_filename": self._logo_filename,
+            "address": self.address_edit.toPlainText().strip(),
+            "phones": self.phones_edit.text().strip(),
+            "email": self.email_edit.text().strip(),
+            "website": self.website_edit.text().strip(),
+            "gstin": self.gstin_edit.text().strip().upper(),
+            "hsn_code": self.hsn_edit.text().strip() or "9963",
+            "gst_enabled": self.gst_toggle.isChecked(),
+            "cgst_rate": self.cgst_spin.value(),
+            "sgst_rate": self.sgst_spin.value(),
+            "invoice_prefix": self.prefix_edit.text(),
+            "next_invoice_number": self.next_num_spin.value(),
+            "invoice_padding": self.padding_spin.value(),
+            "default_checkin_time": self.checkin_time_edit.time().toString("hh:mm AP"),
+            "default_checkout_time": self.checkout_time_edit.time().toString("hh:mm AP"),
+            "terms_policy": self.terms_edit.toPlainText(),
+        }
+
+        room_types: list[dict[str, Any]] = []
+        for r in range(self.room_types_table.rowCount()):
+            name_item = self.room_types_table.item(r, 0)
+            rate_spin = self.room_types_table.cellWidget(r, 1)
+            hsn_item = self.room_types_table.item(r, 2)
+            name = name_item.text().strip() if name_item else ""
+            if not name:
+                continue
+            rate = rate_spin.value() if isinstance(rate_spin, QtWidgets.QDoubleSpinBox) else 0.0
+            hsn = hsn_item.text().strip() if hsn_item else (settings_payload["hsn_code"] or "9963")
+            room_types.append({"name": name, "default_rate": rate, "hsn_code": hsn or "9963"})
+
+        meal_plans: list[str] = []
+        for r in range(self.meal_plans_table.rowCount()):
+            item = self.meal_plans_table.item(r, 0)
+            if item and item.text().strip():
+                meal_plans.append(item.text().strip())
+
+        self.db.save_settings(settings_payload)
+        self.db.replace_room_types(room_types)
+        self.db.replace_meal_plans(meal_plans)
+        self.settings_saved.emit()
+        show_info(self, "Settings Saved", "Hotel settings, room types, and meal plans have been updated.")
+
+    def _on_backup_now(self) -> None:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dest = self.db.backups_dir / f"manual_backup_{stamp}.db"
+        self.db.export_backup(dest)
+        self._refresh_backup_info()
+        show_info(self, "Backup Created", f"Backup saved to:\n{dest}")
+
+    def _on_export_backup(self) -> None:
+        default_name = f"hotel_billing_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
+        dest, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export Database Backup",
+            default_name,
+            "SQLite Backup (*.db)",
+        )
+        if not dest:
+            return
+        if not dest.lower().endswith(".db"):
+            dest += ".db"
+        self.db.export_backup(Path(dest))
+        show_info(self, "Backup Exported", f"Database backup exported successfully to:\n{dest}")
+
+    def _on_import_backup(self) -> None:
+        src, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Import Database Backup",
+            str(self.db.backups_dir),
+            "SQLite Backup (*.db)",
+        )
+        if not src:
+            return
+        ok = confirm_action(
+            self,
+            "Confirm Import Backup",
+            "Importing a backup will replace your current bills, customers, and settings.\n"
+            "A safety backup of your current data will be created automatically first.\n\n"
+            "Continue?",
+        )
+        if not ok:
+            return
+        try:
+            self.db.import_backup(Path(src))
+        except InvalidBackupError as exc:
+            show_error(self, "Invalid Backup File", str(exc))
+            return
+        except Exception as exc:
+            show_error(self, "Import Failed", str(exc))
+            return
+
+        self.refresh()
+        self.database_restored.emit()
+        show_info(self, "Backup Imported", "Database restored successfully.")

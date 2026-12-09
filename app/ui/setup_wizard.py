@@ -138,7 +138,7 @@ class SetupWizard(QtWidgets.QWizard):
         split.addLayout(mp_box, 1)
         layout.addLayout(split)
 
-        layout.addWidget(QtWidgets.QLabel("Terms & Policy (Printed as Page 2+):", page))
+        layout.addWidget(QtWidgets.QLabel("Terms & Policy:", page))
         self.terms_edit = QtWidgets.QPlainTextEdit(page)
         self.terms_edit.setMinimumHeight(130)
         layout.addWidget(self.terms_edit)

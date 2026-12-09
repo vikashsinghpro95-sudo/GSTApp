@@ -155,99 +155,6 @@ def test_bill_editor_calculations_autofill_and_duplicate(tmp_path: Path) -> None
     win.close()
 
 
-def test_phase4_reports_audit_dashboard_bills_sorting_quick_pay_and_staff_role(tmp_path: Path) -> None:
-    app = _get_app()
-    db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
-    bid = db.save_bill(
-        {
-            "invoice_no": "037-00101",
-            "guest_name": "Phase Four Guest",
-            "arrival_date": QtCore.QDate.currentDate().toString("yyyy-MM-dd"),
-            "departure_date": QtCore.QDate.currentDate().toString("yyyy-MM-dd"),
-            "room_lines": [
-                {
-                    "room_type": "Deluxe",
-                    "hsn_code": "9963",
-                    "checkin_datetime": "2026-12-09 12:00",
-                    "checkout_datetime": "2026-12-10 10:00",
-                    "days": 1,
-                    "rate": 2000.0,
-                    "cgst_rate": 2.5,
-                    "sgst_rate": 2.5,
-                }
-            ],
-            "payments": [],
-        }
-    )
-
-    win = MainWindow(db, actor_role="Owner")
-
-    # Dashboard & 7-day chart refresh
-    win._switch_page(win.PAGE_DASHBOARD)
-    assert win.dashboard_page.checkouts_card.value_label.text() == "1"
-
-    # Bills List sorting & Quick Payment via DB
-    win._switch_page(win.PAGE_BILLS_LIST)
-    assert win.bills_list_page.table.isSortingEnabled()
-    assert win.bills_list_page.table.rowCount() == 1
-    db.add_payment_to_bill(bid, QtCore.QDate.currentDate().toString("yyyy-MM-dd"), "UPI", 1000.0, actor_role="Owner")
-    win.bills_list_page.refresh()
-    assert "Paid: ₹ 1,000.00" in win.bills_list_page.summary_lbl.text()
-
-    # Reports & Audit Log pages populate cleanly
-    win._switch_page(win.PAGE_REPORTS)
-    assert win.reports_page.b2b_table.rowCount() == 1
-    assert win.reports_page.modes_table.rowCount() == 1
-
-    win._switch_page(win.PAGE_AUDIT)
-    assert win.audit_page.table.rowCount() >= 2
-
-    # Switch to Staff role and verify restricted controls
-    win.set_actor_role("Staff")
-    assert win.role_lbl.text() == "Active Role: Staff"
-    win._switch_page(win.PAGE_BILLS_LIST)
-    win.bills_list_page.table.selectRow(0)
-    assert not win.bills_list_page.delete_btn.isEnabled()
-
-    win._switch_page(win.PAGE_SETTINGS)
-    assert not win.settings_page.save_btn.isEnabled()
-    assert not win.settings_page.import_btn.isEnabled()
-
-    # QuickPaymentDialog & PinLoginDialog & AuditLogPage filter
-    from app.db import hash_pin
-    from app.ui.bills_list_page import QuickPaymentDialog
-    from app.ui.widgets import PinLoginDialog
-
-    pay_dlg = QuickPaymentDialog(db.get_bill(bid), parent=win)
-    pay_dlg.amount_spin.setValue(250.0)
-    p_date, p_mode, p_amt = pay_dlg.get_payment()
-    assert p_amt == 250.0 and p_mode == "Cash" and len(p_date) == 10
-
-    s = db.get_settings()
-    s["pin_enabled"] = 1
-    s["owner_pin_hash"] = hash_pin("8888")
-    s["staff_pin_hash"] = hash_pin("2222")
-    db.save_settings(s, actor_role="Owner")
-
-    pin_dlg = PinLoginDialog(db, parent=win)
-    pin_dlg.pin_edit.setText("0000")
-    pin_dlg._on_submit()
-    assert pin_dlg.authenticated_role is None
-    assert not pin_dlg.err_lbl.isHidden()
-    pin_dlg.pin_edit.setText("2222")
-    pin_dlg._on_submit()
-    assert pin_dlg.authenticated_role == "Staff"
-
-    win._switch_page(win.PAGE_AUDIT)
-    idx_add = win.audit_page.action_combo.findData("add_payment")
-    assert idx_add >= 0
-    win.audit_page.action_combo.setCurrentIndex(idx_add)
-    assert win.audit_page.table.rowCount() >= 1
-
-    app.processEvents()
-    win.close()
-
-
 def test_bill_editor_preserves_bill_date_and_preview_cleans_temp_file(tmp_path: Path) -> None:
     app = _get_app()
     db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
@@ -325,7 +232,10 @@ def test_setup_wizard_and_gstin_state_autofill_extra_bed_rate(tmp_path: Path) ->
     win.close()
 
 
-def test_phase4_reports_audit_dashboard_bills_sorting_quick_pay_and_staff_role(tmp_path: Path) -> None:
+def test_phase4_reports_audit_dashboard_bills_sorting_quick_pay_and_staff_role(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("app.ui.settings_page.show_info", lambda *args, **kwargs: None)
     app = _get_app()
     db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
     bid = db.save_bill(
@@ -360,7 +270,9 @@ def test_phase4_reports_audit_dashboard_bills_sorting_quick_pay_and_staff_role(t
     win._switch_page(win.PAGE_BILLS_LIST)
     assert win.bills_list_page.table.isSortingEnabled()
     assert win.bills_list_page.table.rowCount() == 1
-    db.add_payment_to_bill(bid, QtCore.QDate.currentDate().toString("yyyy-MM-dd"), "UPI", 1000.0, actor_role="Owner")
+    db.add_payment_to_bill(
+        bid, QtCore.QDate.currentDate().toString("yyyy-MM-dd"), "UPI", 1000.0, actor_role="Owner"
+    )
     win.bills_list_page.refresh()
     assert "Paid: ₹ 1,000.00" in win.bills_list_page.summary_lbl.text()
 
@@ -382,6 +294,17 @@ def test_phase4_reports_audit_dashboard_bills_sorting_quick_pay_and_staff_role(t
     win._switch_page(win.PAGE_SETTINGS)
     assert not win.settings_page.save_btn.isEnabled()
     assert not win.settings_page.import_btn.isEnabled()
+    assert win.settings_page.terms_mode_combo.currentData() == "auto"
+
+    # Owner updates terms_mode through SettingsPage
+    win.set_actor_role("Owner")
+    idx_sep = win.settings_page.terms_mode_combo.findData("separate")
+    assert idx_sep >= 0
+    win.settings_page.terms_mode_combo.setCurrentIndex(idx_sep)
+    win.settings_page._on_save()
+    assert db.get_settings()["terms_mode"] == "separate"
+    win.settings_page.refresh()
+    assert win.settings_page.terms_mode_combo.currentData() == "separate"
 
     # QuickPaymentDialog & PinLoginDialog & AuditLogPage filter
     from app.db import hash_pin

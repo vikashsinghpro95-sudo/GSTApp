@@ -28,7 +28,7 @@ from app.utils import (
 )
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 DEFAULT_TERMS_POLICY = """1. Standard Check-In time is 12:00 PM and Check-Out time is 10:00 AM.
 2. Early check-in and late check-out are subject to room availability and additional charges may apply.
@@ -156,6 +156,7 @@ class Database:
                 (3, self._migrate_v3),
                 (4, self._migrate_v4),
                 (5, self._migrate_v5),
+                (6, self._migrate_v6),
             ]
             pending = [(v, fn) for v, fn in migrations if v > current]
 
@@ -452,6 +453,12 @@ class Database:
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_logs(timestamp)")
 
+    def _migrate_v6(self, conn: sqlite3.Connection) -> None:
+        """Add configurable terms_mode ('auto' | 'separate' | 'none') to settings."""
+        s_cols = {row["name"] for row in conn.execute("PRAGMA table_info(settings)").fetchall()}
+        if "terms_mode" not in s_cols:
+            conn.execute("ALTER TABLE settings ADD COLUMN terms_mode TEXT NOT NULL DEFAULT 'auto'")
+
     # ------------------------------------------------------------------
     # Backups (Daily, Close, Secondary Mirror, Export/Import, Integrity Check)
     # ------------------------------------------------------------------
@@ -668,6 +675,7 @@ class Database:
         pdf_layout = str(data.get("pdf_layout", "classic")).strip().lower()
         if pdf_layout not in ("classic", "modern"):
             pdf_layout = "classic"
+        raw_terms_mode = data.get("terms_mode")
         gst_slabs_val = data.get("gst_slabs")
         if isinstance(gst_slabs_val, list):
             gst_slabs_json = json.dumps(gst_slabs_val)
@@ -700,6 +708,11 @@ class Database:
             if fy_enabled and not fy_label:
                 fy_label = get_financial_year_label()
                 inv_prefix = fy_label
+            terms_mode = str(
+                (raw_terms_mode if raw_terms_mode is not None else cur_row.get("terms_mode", "auto")) or "auto"
+            ).strip().lower()
+            if terms_mode not in ("auto", "separate", "none"):
+                terms_mode = "auto"
 
             conn.execute(
                 """
@@ -722,6 +735,7 @@ class Database:
                     default_checkin_time = ?,
                     default_checkout_time = ?,
                     terms_policy = ?,
+                    terms_mode = ?,
                     pdf_layout = ?,
                     footer_text = ?,
                     signature_data = ?,
@@ -762,6 +776,7 @@ class Database:
                     str(data.get("default_checkin_time", "12:00 PM")).strip() or "12:00 PM",
                     str(data.get("default_checkout_time", "10:00 AM")).strip() or "10:00 AM",
                     str(data.get("terms_policy", "")),
+                    terms_mode,
                     pdf_layout,
                     str(data.get("footer_text", "E. & O.E.")).strip(),
                     data.get("signature_data"),

@@ -395,8 +395,20 @@ class SettingsPage(QtWidgets.QWidget):
         pdf_card.main_layout.addLayout(pdf_split)
         layout.addWidget(pdf_card)
 
-        # 5. Terms & Policy (Page 2+ of PDF)
-        terms_card = SectionCard("Terms & Policy (Printed as Page 2+ of Every Bill)", content)
+        # 5. Terms & Policy
+        terms_card = SectionCard("Terms & Policy", content)
+        tm_row = QtWidgets.QHBoxLayout()
+        tm_row.setSpacing(8)
+        tm_lbl = QtWidgets.QLabel("Terms Placement on Voucher PDF:", self)
+        self.terms_mode_combo = NoWheelComboBox(self)
+        self.terms_mode_combo.addItem("Auto (Same Page if Fits, Next Page Otherwise)", "auto")
+        self.terms_mode_combo.addItem("Separate Page (Always Start on Page 2)", "separate")
+        self.terms_mode_combo.addItem("Do Not Print Terms", "none")
+        tm_row.addWidget(tm_lbl)
+        tm_row.addWidget(self.terms_mode_combo)
+        tm_row.addStretch(1)
+        terms_card.main_layout.addLayout(tm_row)
+
         terms_hint = QtWidgets.QLabel(
             "Markup supported: lines ending with ':' or wrapped in **...** render as bold headings; "
             "lines starting with '- ' or '• ' render as bullets; **bold** works inline.",
@@ -730,6 +742,9 @@ class SettingsPage(QtWidgets.QWidget):
             )
 
         self.terms_edit.setPlainText(s.get("terms_policy", ""))
+        terms_mode = str(s.get("terms_mode", "auto") or "auto").strip().lower()
+        tm_idx = self.terms_mode_combo.findData(terms_mode)
+        self.terms_mode_combo.setCurrentIndex(max(0, tm_idx))
 
         layout_mode = str(s.get("pdf_layout", "classic")).strip().lower()
         idx = self.pdf_layout_combo.findData(layout_mode)
@@ -856,6 +871,7 @@ class SettingsPage(QtWidgets.QWidget):
             "default_checkin_time": self.checkin_time_edit.time().toString("hh:mm AP"),
             "default_checkout_time": self.checkout_time_edit.time().toString("hh:mm AP"),
             "terms_policy": self.terms_edit.toPlainText(),
+            "terms_mode": self.terms_mode_combo.currentData() or "auto",
             "pdf_layout": self.pdf_layout_combo.currentData() or "classic",
             "footer_text": self.footer_text_edit.toPlainText().strip() or "E. & O.E.",
             "signature_data": self._signature_data,

@@ -304,45 +304,53 @@ def build_terms_flowables(
     raw_terms: str,
     styles: dict[str, ParagraphStyle],
     usable_width: float,
+    compact: bool = False,
 ) -> list[Any]:
-    """Parse Terms & Policy markup into Paragraphs that flow cleanly across pages."""
+    """Parse Terms & Policy markup into Paragraphs that flow cleanly or stay compact."""
     text = (raw_terms or "").strip()
+    h_key = "terms_compact_heading" if compact else "terms_heading"
+    b_key = "terms_compact_body" if compact else "terms_body"
+    bul_key = "terms_compact_bullet" if compact else "terms_bullet"
+    blank_gap = 2 if compact else 5
+    indic_pt = 7.0 if compact else 9.0
+    indic_gap = 1.5 if compact else 3
+
     if not text:
-        return [Paragraph("No terms and policy configured.", styles["terms_body"])]
+        return [Paragraph("No terms and policy configured.", styles[b_key])]
 
     flowables: list[Any] = []
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
-            flowables.append(Spacer(1, 5))
+            flowables.append(Spacer(1, blank_gap))
             continue
 
         if _has_complex_indic(line):
-            img = _render_indic_flowable(line, usable_width - 12, font_size_pt=9.0)
+            img = _render_indic_flowable(line, usable_width - 12, font_size_pt=indic_pt)
             if img is not None:
                 flowables.append(img)
-                flowables.append(Spacer(1, 3))
+                flowables.append(Spacer(1, indic_gap))
                 continue
 
         # Bold heading line: ends with ':' or wrapped entirely in **...**
         is_wrapped_bold = line.startswith("**") and line.endswith("**") and len(line) > 4
         if is_wrapped_bold:
             heading_txt = escape(line[2:-2].strip())
-            flowables.append(Paragraph(f"<b>{heading_txt}</b>", styles["terms_heading"]))
+            flowables.append(Paragraph(f"<b>{heading_txt}</b>", styles[h_key]))
             continue
 
         if line.endswith(":") and not line.startswith(("-", "•")):
-            flowables.append(Paragraph(f"<b>{_inline_markup(line)}</b>", styles["terms_heading"]))
+            flowables.append(Paragraph(f"<b>{_inline_markup(line)}</b>", styles[h_key]))
             continue
 
         if line.startswith(("- ", "• ")):
             item_txt = line[2:].strip()
             flowables.append(
-                Paragraph(_inline_markup(item_txt), styles["terms_bullet"], bulletText="•")
+                Paragraph(_inline_markup(item_txt), styles[bul_key], bulletText="•")
             )
             continue
 
-        flowables.append(Paragraph(_inline_markup(line), styles["terms_body"]))
+        flowables.append(Paragraph(_inline_markup(line), styles[b_key]))
 
     return flowables
 
@@ -555,7 +563,7 @@ def _build_styles(reg_font: str, bold_font: str) -> dict[str, ParagraphStyle]:
             "terms_body",
             parent=base["Normal"],
             fontName=reg_font,
-            fontSize=8.8,
+            fontSize=9.0,
             leading=13,
             spaceAfter=2,
             textColor=SLATE_DARK,
@@ -564,11 +572,49 @@ def _build_styles(reg_font: str, bold_font: str) -> dict[str, ParagraphStyle]:
             "terms_bullet",
             parent=base["Normal"],
             fontName=reg_font,
-            fontSize=8.8,
+            fontSize=9.0,
             leading=13,
             leftIndent=14,
             bulletIndent=4,
             spaceAfter=2,
+            textColor=SLATE_DARK,
+        ),
+        "terms_compact_head_bar": ParagraphStyle(
+            "terms_compact_head_bar",
+            parent=base["Normal"],
+            fontName=bold_font,
+            fontSize=7.2,
+            leading=9.2,
+            textColor=NAVY,
+        ),
+        "terms_compact_heading": ParagraphStyle(
+            "terms_compact_heading",
+            parent=base["Normal"],
+            fontName=bold_font,
+            fontSize=7.2,
+            leading=9.2,
+            spaceBefore=2,
+            spaceAfter=0.5,
+            textColor=NAVY,
+        ),
+        "terms_compact_body": ParagraphStyle(
+            "terms_compact_body",
+            parent=base["Normal"],
+            fontName=reg_font,
+            fontSize=7.0,
+            leading=9.2,
+            spaceAfter=0.5,
+            textColor=SLATE_DARK,
+        ),
+        "terms_compact_bullet": ParagraphStyle(
+            "terms_compact_bullet",
+            parent=base["Normal"],
+            fontName=reg_font,
+            fontSize=7.0,
+            leading=9.2,
+            leftIndent=9,
+            bulletIndent=2,
+            spaceAfter=0.5,
             textColor=SLATE_DARK,
         ),
     }
@@ -1291,9 +1337,7 @@ def _build_classic_page1(
     sig_table = _build_signature_block(hotel_name, settings, styles, usable_width, classic_labels=True)
     pay_block = _build_payment_receipt_block(bill, settings, totals, styles, usable_width)
 
-    story.append(KeepTogether([summary_box, Spacer(1, 6), sig_table]))
-    story.append(Spacer(1, 6))
-    story.append(KeepTogether([pay_block]))
+    story.append(KeepTogether([summary_box, Spacer(1, 6), sig_table, Spacer(1, 6), pay_block]))
     return story
 
 
@@ -1662,9 +1706,7 @@ def _build_modern_page1(
     sig_table = _build_signature_block(hotel_name, settings, styles, usable_width, classic_labels=False)
     pay_table = _build_payment_receipt_block(bill, settings, totals, styles, usable_width)
 
-    story.append(KeepTogether([summary_split, Spacer(1, 3), eoe_para, Spacer(1, 5), sig_table]))
-    story.append(Spacer(1, 7))
-    story.append(KeepTogether([pay_table]))
+    story.append(KeepTogether([summary_split, Spacer(1, 3), eoe_para, Spacer(1, 5), sig_table, Spacer(1, 7), pay_table]))
     return story
 
 
@@ -1701,43 +1743,64 @@ def generate_booking_voucher_pdf(
         story = _build_classic_page1(bill, settings, styles, usable_width)
 
     # ------------------------------------------------------------------
-    # TERMS & POLICY (Page 2+, flowing across pages if long)
+    # TERMS & POLICY ('auto' | 'separate' | 'none')
     # ------------------------------------------------------------------
-    story.append(PageBreak())
     hotel_name = str(settings.get("hotel_name", "")).strip() or "Hotel"
-    terms_header = Table(
-        [
+    terms_mode = str(settings.get("terms_mode", "auto") or "auto").strip().lower()
+    if terms_mode not in ("auto", "separate", "none"):
+        terms_mode = "auto"
+    raw_terms = str(settings.get("terms_policy", "") or "")
+
+    if terms_mode == "separate":
+        story.append(PageBreak())
+        terms_header = Table(
             [
-                _text_flowable(hotel_name, styles["box_head"], usable_width * 0.38, bold=True),
-                Paragraph("<b>TERMS &amp; POLICY</b>", styles["box_head"]),
-                Paragraph(f"Invoice No: <b>{_esc(bill.get('invoice_no', ''))}</b>", styles["td_right"]),
-            ]
-        ],
-        colWidths=[usable_width * 0.40, usable_width * 0.30, usable_width * 0.30],
-    )
-    terms_header.setStyle(
-        TableStyle(
-            [
-                ("BOX", (0, 0), (-1, -1), 0.75, BORDER_STRONG),
-                ("BACKGROUND", (0, 0), (-1, -1), HEADER_BG),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("ALIGN", (1, 0), (1, 0), "CENTER"),
-                ("LEFTPADDING", (0, 0), (-1, -1), 8),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
-                ("TOPPADDING", (0, 0), (-1, -1), 6),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-            ]
+                [
+                    _text_flowable(hotel_name, styles["box_head"], usable_width * 0.38, bold=True),
+                    Paragraph("<b>TERMS &amp; POLICY</b>", styles["box_head"]),
+                    Paragraph(f"Invoice No: <b>{_esc(bill.get('invoice_no', ''))}</b>", styles["td_right"]),
+                ]
+            ],
+            colWidths=[usable_width * 0.40, usable_width * 0.30, usable_width * 0.30],
         )
-    )
-    story.append(terms_header)
-    story.append(Spacer(1, 8))
-    story.extend(
-        build_terms_flowables(
-            str(settings.get("terms_policy", "")),
-            styles,
-            usable_width,
+        terms_header.setStyle(
+            TableStyle(
+                [
+                    ("BOX", (0, 0), (-1, -1), 0.75, BORDER_STRONG),
+                    ("BACKGROUND", (0, 0), (-1, -1), HEADER_BG),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ("ALIGN", (1, 0), (1, 0), "CENTER"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                    ("TOPPADDING", (0, 0), (-1, -1), 6),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ]
+            )
         )
-    )
+        story.append(terms_header)
+        story.append(Spacer(1, 8))
+        story.extend(build_terms_flowables(raw_terms, styles, usable_width, compact=False))
+    elif terms_mode == "auto" and raw_terms.strip():
+        compact_head = Table(
+            [[Paragraph("<b>TERMS &amp; POLICY</b>", styles["terms_compact_head_bar"])]],
+            colWidths=[usable_width],
+        )
+        compact_head.setStyle(
+            TableStyle(
+                [
+                    ("BOX", (0, 0), (-1, -1), 0.5, BORDER_COLOR),
+                    ("BACKGROUND", (0, 0), (-1, -1), HEADER_BG),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                    ("TOPPADDING", (0, 0), (-1, -1), 2),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+                ]
+            )
+        )
+        compact_items = build_terms_flowables(raw_terms, styles, usable_width, compact=True)
+        story.append(Spacer(1, 5))
+        story.append(KeepTogether([compact_head, Spacer(1, 2.5), *compact_items]))
 
     inv_no = str(bill.get("invoice_no", ""))
     footer_note = str(settings.get("footer_text", "E. & O.E.")).strip()
@@ -1763,9 +1826,16 @@ def generate_booking_voucher_qt_pdf(
     hotel_name = escape(str(settings.get("hotel_name", "Hotel")))
     inv_no = escape(str(bill.get("invoice_no", "")))
     guest_name = escape(str(bill.get("guest_name", "")))
-    terms_html = "<br/>".join(
-        escape(line) for line in str(settings.get("terms_policy", "")).splitlines()
-    )
+    raw_terms = str(settings.get("terms_policy", "") or "")
+    terms_mode = str(settings.get("terms_mode", "auto") or "auto").strip().lower()
+    if terms_mode not in ("auto", "separate", "none"):
+        terms_mode = "auto"
+    terms_html = "<br/>".join(escape(line) for line in raw_terms.splitlines())
+    terms_section_html = ""
+    if terms_mode == "separate":
+        terms_section_html = f'<div style="page-break-before: always;"><h3>TERMS &amp; POLICY</h3><p>{terms_html or "No terms and policy configured."}</p></div>'
+    elif terms_mode == "auto" and raw_terms.strip():
+        terms_section_html = f'<div style="margin-top:8px; font-size:7pt; line-height:9.2pt;"><b>TERMS &amp; POLICY</b><br/>{terms_html}</div>'
 
     rows_html = ""
     for idx, line in enumerate(computed_lines, start=1):
@@ -1787,10 +1857,7 @@ def generate_booking_voucher_qt_pdf(
     </table>
     <p><b>Grand Total:</b> ₹ {format_inr(totals['grand_total'])} ({escape(amount_in_words_indian(totals['grand_total']))})</p>
     <p><b>Balance Due:</b> ₹ {format_inr(totals['balance_due'])}</p>
-    <div style="page-break-before: always;">
-      <h3>TERMS &amp; POLICY</h3>
-      <p>{terms_html}</p>
-    </div>
+    {terms_section_html}
     </body></html>
     """
 

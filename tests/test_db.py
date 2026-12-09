@@ -337,6 +337,7 @@ def test_v1_to_v2_migration_preserves_existing_data(tmp_path: Path) -> None:
     assert bills[0]["invoice_no"] == "037-00100"
     assert bills[0]["status"] == "Confirmed"
     assert bills[0]["deleted_at"] is None
+    assert upgraded.get_settings()["terms_mode"] == "auto"
     assert any(p.name.startswith("pre_migrate_") for p in (tmp_path / "backups").glob("pre_migrate_*.db"))
     assert upgraded.list_audit_logs() == []
 
@@ -431,9 +432,20 @@ def test_customer_gstin_search_merge_duplicates_and_services_discount(tmp_path: 
 def test_phase4_reports_audit_pin_fy_numbering_and_safety_backups(tmp_path: Path) -> None:
     from app.db import SCHEMA_VERSION, hash_pin, verify_pin
 
-    assert SCHEMA_VERSION == 5
+    assert SCHEMA_VERSION == 6
     sec_dir = tmp_path / "cloud_mirror"
     db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+
+    s0 = db.get_settings()
+    assert s0["terms_mode"] == "auto"
+    s0["terms_mode"] = "invalid_value"
+    db.save_settings(s0)
+    assert db.get_settings()["terms_mode"] == "auto"
+    s0["terms_mode"] = "separate"
+    db.save_settings(s0)
+    assert db.get_settings()["terms_mode"] == "separate"
+    s0["terms_mode"] = "auto"
+    db.save_settings(s0)
 
     # PIN hashing & role authentication
     owner_hash = hash_pin("9999")

@@ -1,4 +1,4 @@
-"""Tests for 2-page ReportLab PDF generation and Excel/CSV export."""
+"""Tests for ReportLab PDF generation (single/multi-page layouts) and Excel/CSV export."""
 
 from __future__ import annotations
 
@@ -106,14 +106,13 @@ def test_pdf_generation_with_and_without_payments(tmp_path: Path) -> None:
 
     doc = QtPdf.QPdfDocument()
     assert doc.load(str(pdf_no_pay)) == QtPdf.QPdfDocument.Error.None_
-    assert doc.pageCount() == 2
+    assert doc.pageCount() == 1
 
-    # Check rendered pages are crisp non-null images
-    for p_idx in range(2):
-        img = doc.render(p_idx, QtCore.QSize(595, 842))
-        assert not img.isNull()
+    # Check rendered page is a crisp non-null image
+    img = doc.render(0, QtCore.QSize(595, 842))
+    assert not img.isNull()
 
-    # Now add payments and verify PDF with payments
+    # Now add payments and verify PDF with payments stays 1 page under default 'auto'
     bill["payments"] = [
         {"payment_date": "2026-12-09", "payment_type": "UPI", "amount": 10000.0},
         {"payment_date": "2026-12-10", "payment_type": "Card", "amount": 8350.0},
@@ -121,7 +120,8 @@ def test_pdf_generation_with_and_without_payments(tmp_path: Path) -> None:
     pdf_with_pay = tmp_path / "voucher_with_payment.pdf"
     generate_booking_voucher_pdf(bill, db.get_settings(), pdf_with_pay)
     assert doc.load(str(pdf_with_pay)) == QtPdf.QPdfDocument.Error.None_
-    assert doc.pageCount() == 2
+    assert doc.pageCount() == 1
+    doc.close()
 
 
 def test_excel_and_csv_export(tmp_path: Path) -> None:
@@ -234,12 +234,21 @@ def test_pdf_unicode_classic_modern_indic_qr_signature_and_long_terms(tmp_path: 
     generate_booking_voucher_pdf(bill, db.get_settings(), classic_pdf, layout="classic")
     doc = QtPdf.QPdfDocument()
     assert doc.load(str(classic_pdf)) == QtPdf.QPdfDocument.Error.None_
-    # Many rooms + flowing long terms should span >= 3 pages cleanly
+    # 13 rooms + 78 compact clauses: KeepTogether moves terms block cleanly to Page 2
+    assert doc.pageCount() >= 2
+    doc.close()
+
+    # In 'separate' (9pt) mode, 78 long terms flow onto Page 3+
+    s_sep = db.get_settings()
+    s_sep["terms_mode"] = "separate"
+    classic_sep_pdf = tmp_path / "classic_sep_long.pdf"
+    generate_booking_voucher_pdf(bill, s_sep, classic_sep_pdf, layout="classic")
+    assert doc.load(str(classic_sep_pdf)) == QtPdf.QPdfDocument.Error.None_
     assert doc.pageCount() >= 3
     doc.close()
 
     modern_pdf = tmp_path / "modern_long.pdf"
-    generate_booking_voucher_pdf(bill, db.get_settings(), modern_pdf, layout="modern")
+    generate_booking_voucher_pdf(bill, s_sep, modern_pdf, layout="modern")
     assert doc.load(str(modern_pdf)) == QtPdf.QPdfDocument.Error.None_
     assert doc.pageCount() >= 3
     doc.close()
@@ -300,7 +309,7 @@ def test_services_discount_cancellation_receipt_pdf_and_customer_import_export(t
     generate_booking_voucher_pdf(bill, db.get_settings(), cancel_pdf)
     doc = QtPdf.QPdfDocument()
     assert doc.load(str(cancel_pdf)) == QtPdf.QPdfDocument.Error.None_
-    assert doc.pageCount() >= 2
+    assert doc.pageCount() == 1
     doc.close()
 
     rcpt_pdf = tmp_path / "payment_receipt.pdf"
@@ -366,3 +375,105 @@ def test_phase4_multisheet_bills_excel_and_reports_exports(tmp_path: Path) -> No
         ["Payment Mode", "Amount"], [["Card", 2000.0]], tmp_path / "modes.csv"
     )
     assert csv_sec.exists()
+
+
+def test_terms_mode_auto_separate_none_and_45_rooms(tmp_path: Path) -> None:
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    assert app is not None
+
+    db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+    settings = db.get_settings()
+    assert settings["terms_mode"] == "auto"
+    settings["hotel_name"] = "Compact Stay Inn"
+    settings["terms_policy"] = "1. Standard check-in 12:00 PM & check-out 10:00 AM.\n2. Valid Photo ID required."
+    db.save_settings(settings)
+
+    one_room_id = db.save_bill(
+        {
+            "invoice_no": "037-00011",
+            "bill_date": "2026-12-09",
+            "guest_name": "Single Room Guest",
+            "arrival_date": "2026-12-09",
+            "departure_date": "2026-12-10",
+            "room_lines": [
+                {
+                    "room_type": "Deluxe Room",
+                    "hsn_code": "9963",
+                    "checkin_datetime": "2026-12-09 12:00",
+                    "checkout_datetime": "2026-12-10 10:00",
+                    "days": 1,
+                    "rate": 3500.0,
+                }
+            ],
+            "payments": [],
+        }
+    )
+    one_room = db.get_bill(one_room_id)
+    assert one_room is not None
+
+    doc = QtPdf.QPdfDocument()
+    # Default 'auto' fits 1 room + short terms cleanly on 1 page
+    p_auto = tmp_path / "one_room_auto.pdf"
+    generate_booking_voucher_pdf(one_room, db.get_settings(), p_auto)
+    assert doc.load(str(p_auto)) == QtPdf.QPdfDocument.Error.None_
+    assert doc.pageCount() == 1
+    doc.close()
+
+    # With payments included, still 1 page in 'auto'
+    one_room["payments"] = [
+        {"payment_date": "2026-12-09", "payment_type": "UPI", "amount": 2000.0}
+    ]
+    p_auto_pay = tmp_path / "one_room_auto_pay.pdf"
+    generate_booking_voucher_pdf(one_room, db.get_settings(), p_auto_pay)
+    assert doc.load(str(p_auto_pay)) == QtPdf.QPdfDocument.Error.None_
+    assert doc.pageCount() == 1
+    doc.close()
+
+    # 'none' omits terms -> 1 page
+    s_none = db.get_settings()
+    s_none["terms_mode"] = "none"
+    p_none = tmp_path / "one_room_none.pdf"
+    generate_booking_voucher_pdf(one_room, s_none, p_none)
+    assert doc.load(str(p_none)) == QtPdf.QPdfDocument.Error.None_
+    assert doc.pageCount() == 1
+    doc.close()
+
+    # 'separate' forces Page 2 -> 2 pages
+    s_sep = db.get_settings()
+    s_sep["terms_mode"] = "separate"
+    p_sep = tmp_path / "one_room_separate.pdf"
+    generate_booking_voucher_pdf(one_room, s_sep, p_sep)
+    assert doc.load(str(p_sep)) == QtPdf.QPdfDocument.Error.None_
+    assert doc.pageCount() == 2
+    doc.close()
+
+    # 45 room lines overflows across >= 2 pages cleanly (with KeepTogether totals+sig+payment)
+    many_rooms = [
+        {
+            "room_type": f"Room {i}",
+            "hsn_code": "9963",
+            "checkin_datetime": "2026-12-09 12:00",
+            "checkout_datetime": "2026-12-10 10:00",
+            "days": 1,
+            "rate": 2500.0,
+        }
+        for i in range(1, 46)
+    ]
+    big_id = db.save_bill(
+        {
+            "invoice_no": "037-00045",
+            "bill_date": "2026-12-09",
+            "guest_name": "Bulk Booking",
+            "arrival_date": "2026-12-09",
+            "departure_date": "2026-12-10",
+            "room_lines": many_rooms,
+            "payments": [{"payment_date": "2026-12-09", "payment_type": "Bank", "amount": 50000.0}],
+        }
+    )
+    big_bill = db.get_bill(big_id)
+    assert big_bill is not None
+    p_big = tmp_path / "many_rooms_45.pdf"
+    generate_booking_voucher_pdf(big_bill, db.get_settings(), p_big)
+    assert doc.load(str(p_big)) == QtPdf.QPdfDocument.Error.None_
+    assert doc.pageCount() >= 2
+    doc.close()

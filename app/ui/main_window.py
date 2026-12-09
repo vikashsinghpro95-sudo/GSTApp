@@ -82,7 +82,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         sb_layout.addStretch(1)
 
-        shortcut_hint = QtWidgets.QLabel("Shortcuts:\nCtrl+N  New Bill\nCtrl+S  Save Bill", sidebar)
+        shortcut_hint = QtWidgets.QLabel(
+            "Shortcuts:\nCtrl+N  New Bill\nCtrl+S  Save Bill\nCtrl+P  Print Bill", sidebar
+        )
         shortcut_hint.setStyleSheet(
             "color: #94A3B8; font-size: 11px; background: #1E293B; border-radius: 6px; padding: 8px 10px;"
         )
@@ -124,12 +126,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.statusBar().showMessage(f"Ready  |  Database: {self.db.db_path}")
 
     def _bind_shortcuts(self) -> None:
-        # Qt maps "Ctrl+..." to Command on macOS; also bind Meta+S / Meta+N on macOS so physical Control works too.
+        # Qt maps "Ctrl+..." to Command on macOS; also bind Meta+... on macOS so physical Control works too.
         new_seqs = ["Ctrl+N"]
         save_seqs = ["Ctrl+S"]
+        print_seqs = ["Ctrl+P"]
         if sys.platform == "darwin":
             new_seqs.append("Meta+N")
             save_seqs.append("Meta+S")
+            print_seqs.append("Meta+P")
 
         for seq in new_seqs:
             sc = QtGui.QShortcut(QtGui.QKeySequence(seq), self)
@@ -141,6 +145,11 @@ class MainWindow(QtWidgets.QMainWindow):
             sc.setContext(QtCore.Qt.ShortcutContext.ApplicationShortcut)
             sc.activated.connect(self._trigger_save_shortcut)
 
+        for seq in print_seqs:
+            sc = QtGui.QShortcut(QtGui.QKeySequence(seq), self)
+            sc.setContext(QtCore.Qt.ShortcutContext.ApplicationShortcut)
+            sc.activated.connect(self._trigger_print_shortcut)
+
     def _trigger_save_shortcut(self) -> None:
         current = self.stack.currentIndex()
         if current == self.PAGE_BILL_EDITOR:
@@ -149,6 +158,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.settings_page._on_save()
         else:
             self.statusBar().showMessage("Open a bill to save with Ctrl+S, or press Ctrl+N to create a new bill.", 4000)
+
+    def _trigger_print_shortcut(self) -> None:
+        if self.stack.currentIndex() == self.PAGE_BILL_EDITOR:
+            self.bill_editor_page.print_bill()
+        else:
+            self.statusBar().showMessage("Open a bill to print with Ctrl+P.", 3500)
 
     def _confirm_discard_if_needed(self) -> bool:
         if self.stack.currentIndex() == self.PAGE_BILL_EDITOR and self.bill_editor_page.is_dirty():

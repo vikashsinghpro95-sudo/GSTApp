@@ -145,6 +145,13 @@ def main() -> int:
         except Exception as exc:
             logger.warning("Daily auto-backup failed (continuing startup): %s", exc)
 
+        s = db.get_settings()
+        if not s.get("setup_completed") and not (s.get("hotel_name") or "").strip():
+            from app.ui.setup_wizard import SetupWizard
+
+            wiz = SetupWizard(db)
+            wiz.exec()
+
         window = MainWindow(db)
         window.show()
         return app.exec()

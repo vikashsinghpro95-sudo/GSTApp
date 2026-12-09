@@ -3,14 +3,22 @@
 import pytest
 
 from app.utils import (
+    DEFAULT_CANCELLATION_TIERS,
+    DEFAULT_GST_SLABS,
     amount_in_words_indian,
+    build_whatsapp_url,
     calculate_bill_totals,
+    calculate_cancellation_charge,
     calculate_room_line,
+    calculate_service_line,
     calculate_stay_days,
     format_display_date,
     format_display_datetime,
     format_inr,
     format_invoice_number,
+    lookup_gst_slab_rate,
+    validate_contact_and_email,
+    validate_gstin,
     validate_invoice_no,
 )
 
@@ -95,3 +103,58 @@ def test_room_line_and_bill_totals_with_and_without_gst() -> None:
     assert totals["grand_total"] == 7875.0
     assert totals["total_paid"] == 5000.0
     assert totals["balance_due"] == 2875.0
+
+
+def test_gstin_checksum_contact_slabs_services_discount_round_off_and_cancel() -> None:
+    # Known valid Indian GSTIN (check digit computed via Mod-36)
+    ok_empty, state_empty, _ = validate_gstin("")
+    assert ok_empty and state_empty == ""
+    ok_valid, state_name, _ = validate_gstin("27AAPFU0939F1ZV")
+    assert ok_valid is True
+    assert state_name == "Maharashtra"
+
+    bad_chk, bad_state, bad_msg = validate_gstin("27AAPFU0939F1ZA")
+    assert bad_chk is False
+    assert bad_state == "Maharashtra"
+    assert "checksum" in bad_msg.lower()
+
+    assert len(validate_contact_and_email("9876543210", "guest@hotel.in")) == 0
+    assert len(validate_contact_and_email("123", "bad-email")) == 2
+
+    # Tariff GST slabs
+    assert lookup_gst_slab_rate(900, DEFAULT_GST_SLABS) == (0.0, 0.0)
+    assert lookup_gst_slab_rate(3500, DEFAULT_GST_SLABS) == (6.0, 6.0)
+    assert lookup_gst_slab_rate(9000, DEFAULT_GST_SLABS) == (9.0, 9.0)
+
+    # Services + Discount + Round-off
+    room = calculate_room_line(
+        days=1, rate=1000.50, extra_bed_amount=0.0, gst_enabled=True, cgst_rate=2.5, sgst_rate=2.5
+    )
+    svc = calculate_service_line(qty=2, rate=250.0, gst_enabled=True, gst_rate=5.0)
+    assert svc["amount"] == 500.0
+    assert svc["line_total"] == 525.0
+
+    totals = calculate_bill_totals(
+        [room],
+        [],
+        service_lines=[svc],
+        discount_type="percent",
+        discount_value=10.0,
+        round_off_enabled=True,
+    )
+    # 1500.50 - 150.05 = 1350.45 before tax; + 5% GST (67.52) = 1417.97 -> round off +0.03 = 1418.00
+    assert totals["discount_amount"] == 150.05
+    assert totals["total_before_tax"] == 1350.45
+    assert totals["grand_total"] == 1418.0
+    assert totals["round_off"] == 0.03
+
+    # Cancellation tiers
+    c_free = calculate_cancellation_charge(10000.0, "2026-12-30", "2026-11-20", DEFAULT_CANCELLATION_TIERS)
+    assert c_free["charge_amount"] == 0.0
+    c_half = calculate_cancellation_charge(10000.0, "2026-12-30", "2026-12-10", DEFAULT_CANCELLATION_TIERS)
+    assert c_half["charge_amount"] == 5000.0
+    c_full = calculate_cancellation_charge(10000.0, "2026-12-30", "2026-12-25", DEFAULT_CANCELLATION_TIERS)
+    assert c_full["charge_amount"] == 10000.0
+
+    wa = build_whatsapp_url("9876543210", "Hello Guest")
+    assert wa.startswith("https://wa.me/919876543210?")

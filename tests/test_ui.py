@@ -25,6 +25,7 @@ def _get_app() -> QtWidgets.QApplication:
 def test_bill_editor_calculations_autofill_and_duplicate(tmp_path: Path) -> None:
     app = _get_app()
     db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+    db.load_sample_data(include_sample_bills=False)
 
     # Seed a saved customer for autofill test
     cid = db.save_customer(
@@ -81,6 +82,15 @@ def test_bill_editor_calculations_autofill_and_duplicate(tmp_path: Path) -> None
     assert isinstance(bed_qty_spin, QtWidgets.QSpinBox)
     bed_amt_spin.setValue(500.0)
     assert bed_qty_spin.value() == 1
+
+    # Test quick-add N rooms, duplicate row, and services/discount
+    ed.multi_room_spin.setValue(1)
+    ed._on_add_multiple_rooms()
+    assert ed.room_table.rowCount() == 2
+    btn_rm = ed.room_table.cellWidget(1, 15)
+    assert isinstance(btn_rm, QtWidgets.QPushButton)
+    ed._remove_room_row_by_widget(btn_rm)
+    assert ed.room_table.rowCount() == 1
 
     assert ed.grand_total_lbl.text() == "₹ 7,875.00"
     assert ed.amount_words_lbl.text() == "Rupees Seven Thousand Eight Hundred Seventy Five Only"
@@ -175,4 +185,48 @@ def test_bill_editor_preserves_bill_date_and_preview_cleans_temp_file(tmp_path: 
     app.processEvents()
     assert not tmp_pdf.exists()
 
+    win.close()
+
+
+def test_setup_wizard_and_gstin_state_autofill_extra_bed_rate(tmp_path: Path) -> None:
+    from app.ui.setup_wizard import SetupWizard
+
+    app = _get_app()
+    db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+    wiz = SetupWizard(db)
+    wiz.hotel_name_edit.setText("Wizard Palace")
+    wiz.extra_bed_spin.setValue(500.0)
+    wiz.room_types_edit.setPlainText("Royal Suite, 6000")
+    wiz.meal_plans_edit.setPlainText("CP (Room + Breakfast)")
+    wiz.accept()
+
+    s = db.get_settings()
+    assert s["setup_completed"] == 1
+    assert s["hotel_name"] == "Wizard Palace"
+    assert s["extra_bed_rate"] == 500.0
+
+    win = MainWindow(db)
+    win.open_new_bill()
+    ed = win.bill_editor_page
+
+    # Extra bed qty * days * extra_bed_rate (1 * 1 * 500 = 500)
+    bed_qty_spin = ed.room_table.cellWidget(0, 7)
+    bed_amt_spin = ed.room_table.cellWidget(0, 8)
+    assert isinstance(bed_qty_spin, QtWidgets.QSpinBox)
+    assert isinstance(bed_amt_spin, QtWidgets.QDoubleSpinBox)
+    bed_qty_spin.setValue(2)
+    assert bed_amt_spin.value() == 1000.0
+
+    # Valid GSTIN auto-fills state
+    ed.guest_gstin_edit.setText("27AAPFU0939F1ZV")
+    assert ed.guest_state_edit.text() == "Maharashtra"
+    assert ed.guest_warn_lbl.isHidden()
+
+    # Invalid GSTIN warns without blocking save
+    ed.guest_gstin_edit.setText("27AAPFU0939F1ZA")
+    assert not ed.guest_warn_lbl.isHidden()
+    ed.guest_name_edit.setText("Warn Guest")
+    assert ed.save_bill() is not None
+
+    app.processEvents()
     win.close()

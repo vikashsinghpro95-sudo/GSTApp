@@ -62,10 +62,17 @@ class SettingsPage(QtWidgets.QWidget):
         top_layout.addLayout(title_box)
         top_layout.addStretch(1)
 
+        wizard_btn = QtWidgets.QPushButton("Setup Wizard...", self)
+        wizard_btn.clicked.connect(self._on_open_wizard)
+        sample_btn = QtWidgets.QPushButton("Load Sample Data", self)
+        sample_btn.clicked.connect(self._on_load_sample_data)
+
         self.save_btn = QtWidgets.QPushButton("Save Settings", self)
         self.save_btn.setProperty("variant", "primary")
         self.save_btn.setMinimumWidth(140)
         self.save_btn.clicked.connect(self._on_save)
+        top_layout.addWidget(wizard_btn)
+        top_layout.addWidget(sample_btn)
         top_layout.addWidget(self.save_btn)
         outer.addWidget(top_bar)
 
@@ -178,6 +185,13 @@ class SettingsPage(QtWidgets.QWidget):
         self.checkout_time_edit = QtWidgets.QTimeEdit(self)
         self.checkout_time_edit.setDisplayFormat("hh:mm AP")
 
+        self.extra_bed_rate_spin = NoWheelDoubleSpinBox(self)
+        self.extra_bed_rate_spin.setRange(0.0, 999_999.99)
+        self.extra_bed_rate_spin.setDecimals(2)
+        self.extra_bed_rate_spin.setPrefix("₹ ")
+
+        self.round_off_chk = QtWidgets.QCheckBox("Auto Round-Off Grand Total to Nearest Rupee", self)
+
         tax_grid.addWidget(QtWidgets.QLabel("Hotel GSTIN"), 0, 0)
         tax_grid.addWidget(self.gstin_edit, 0, 1)
         tax_grid.addWidget(QtWidgets.QLabel("Default HSN / SAC"), 0, 2)
@@ -203,8 +217,64 @@ class SettingsPage(QtWidgets.QWidget):
         tax_grid.addWidget(QtWidgets.QLabel("Default Check-Out Time"), 3, 4)
         tax_grid.addWidget(self.checkout_time_edit, 3, 5)
 
+        tax_grid.addWidget(QtWidgets.QLabel("Extra Bed Rate / Night"), 4, 0)
+        tax_grid.addWidget(self.extra_bed_rate_spin, 4, 1)
+        tax_grid.addWidget(self.round_off_chk, 4, 2, 1, 4)
+
         tax_card.main_layout.addLayout(tax_grid)
         layout.addWidget(tax_card)
+
+        # 2B. User-Configurable Tariff GST Slabs & Cancellation Tiers
+        policies_row = QtWidgets.QHBoxLayout()
+        policies_row.setSpacing(14)
+
+        slabs_card = SectionCard("Tariff-Based GST Slabs (User-Configurable)", content)
+        self.use_slabs_chk = QtWidgets.QCheckBox(
+            "Auto-select room line GST % from nightly tariff slabs (verify rates with your CA)", self
+        )
+        slabs_card.main_layout.addWidget(self.use_slabs_chk)
+        slab_bar = QtWidgets.QHBoxLayout()
+        add_slab_btn = QtWidgets.QPushButton("+ Add Slab", self)
+        add_slab_btn.clicked.connect(lambda: self._add_slab_row(0.0, 0.0, 0.0))
+        del_slab_btn = QtWidgets.QPushButton("Remove", self)
+        del_slab_btn.setProperty("variant", "danger")
+        del_slab_btn.clicked.connect(self._remove_selected_slab)
+        slab_bar.addWidget(add_slab_btn)
+        slab_bar.addWidget(del_slab_btn)
+        slab_bar.addStretch(1)
+        slabs_card.main_layout.addLayout(slab_bar)
+
+        self.slabs_table = QtWidgets.QTableWidget(0, 3, self)
+        self.slabs_table.setHorizontalHeaderLabels(["Min Rate/Night (₹)", "Max Rate/Night (₹)", "Total GST %"])
+        self.slabs_table.verticalHeader().setVisible(False)
+        self.slabs_table.setMinimumHeight(125)
+        self.slabs_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+        slabs_card.main_layout.addWidget(self.slabs_table)
+
+        cancel_card = SectionCard("Cancellation Policy Tiers", content)
+        can_bar = QtWidgets.QHBoxLayout()
+        add_tier_btn = QtWidgets.QPushButton("+ Add Tier", self)
+        add_tier_btn.clicked.connect(lambda: self._add_tier_row(0, 0, 0.0, ""))
+        del_tier_btn = QtWidgets.QPushButton("Remove", self)
+        del_tier_btn.setProperty("variant", "danger")
+        del_tier_btn.clicked.connect(self._remove_selected_tier)
+        can_bar.addWidget(add_tier_btn)
+        can_bar.addWidget(del_tier_btn)
+        can_bar.addStretch(1)
+        cancel_card.main_layout.addLayout(can_bar)
+
+        self.tiers_table = QtWidgets.QTableWidget(0, 4, self)
+        self.tiers_table.setHorizontalHeaderLabels(["Min Days", "Max Days", "Charge %", "Label"])
+        self.tiers_table.verticalHeader().setVisible(False)
+        self.tiers_table.setMinimumHeight(125)
+        thdr = self.tiers_table.horizontalHeader()
+        thdr.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        thdr.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        cancel_card.main_layout.addWidget(self.tiers_table)
+
+        policies_row.addWidget(slabs_card, 1)
+        policies_row.addWidget(cancel_card, 1)
+        layout.addLayout(policies_row)
 
         # 3. Room Types & Meal Plans Master (Side-by-side)
         masters_row = QtWidgets.QHBoxLayout()
@@ -479,6 +549,63 @@ class SettingsPage(QtWidgets.QWidget):
         for r in rows:
             self.meal_plans_table.removeRow(r)
 
+    def _add_slab_row(self, min_r: float, max_r: float, gst_pct: float) -> None:
+        row = self.slabs_table.rowCount()
+        self.slabs_table.insertRow(row)
+        for col, val in ((0, min_r), (1, max_r), (2, gst_pct)):
+            sp = NoWheelDoubleSpinBox(self)
+            sp.setRange(0.0, 9_999_999.0)
+            sp.setDecimals(2)
+            sp.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
+            sp.setValue(float(val))
+            self.slabs_table.setCellWidget(row, col, sp)
+
+    def _remove_selected_slab(self) -> None:
+        rows = sorted({idx.row() for idx in self.slabs_table.selectedIndexes()}, reverse=True)
+        for r in rows:
+            self.slabs_table.removeRow(r)
+
+    def _add_tier_row(self, min_d: int, max_d: int, pct: float, label: str) -> None:
+        row = self.tiers_table.rowCount()
+        self.tiers_table.insertRow(row)
+        for col, val in ((0, min_d), (1, max_d)):
+            sp = NoWheelSpinBox(self)
+            sp.setRange(0, 9999)
+            sp.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
+            sp.setValue(int(val))
+            self.tiers_table.setCellWidget(row, col, sp)
+        pct_sp = NoWheelDoubleSpinBox(self)
+        pct_sp.setRange(0.0, 100.0)
+        pct_sp.setDecimals(1)
+        pct_sp.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
+        pct_sp.setValue(float(pct))
+        self.tiers_table.setCellWidget(row, 2, pct_sp)
+        self.tiers_table.setItem(row, 3, QtWidgets.QTableWidgetItem(label))
+
+    def _remove_selected_tier(self) -> None:
+        rows = sorted({idx.row() for idx in self.tiers_table.selectedIndexes()}, reverse=True)
+        for r in rows:
+            self.tiers_table.removeRow(r)
+
+    def _on_open_wizard(self) -> None:
+        from app.ui.setup_wizard import SetupWizard
+
+        wiz = SetupWizard(self.db, parent=self)
+        if wiz.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            self.refresh()
+            self.settings_saved.emit()
+
+    def _on_load_sample_data(self) -> None:
+        if confirm_action(
+            self,
+            "Load Sample Data",
+            "Populate sample hotel details, room types, meal plans, terms, and a sample bill?",
+        ):
+            self.db.load_sample_data(include_sample_bills=True)
+            self.refresh()
+            self.database_restored.emit()
+            show_info(self, "Sample Data Loaded", "Sample hotel setup and sample booking loaded.")
+
     def refresh(self) -> None:
         s = self.db.get_settings()
         self.hotel_name_edit.setText(s.get("hotel_name", ""))
@@ -508,6 +635,27 @@ class SettingsPage(QtWidgets.QWidget):
         co_h, co_m = parse_time_12h(s.get("default_checkout_time", "10:00 AM"))
         self.checkin_time_edit.setTime(QtCore.QTime(ci_h, ci_m))
         self.checkout_time_edit.setTime(QtCore.QTime(co_h, co_m))
+
+        self.extra_bed_rate_spin.setValue(float(s.get("extra_bed_rate", 0.0)))
+        self.round_off_chk.setChecked(bool(s.get("round_off_enabled", 0)))
+        self.use_slabs_chk.setChecked(bool(s.get("use_tariff_slabs", 0)))
+
+        self.slabs_table.setRowCount(0)
+        for slab in s.get("gst_slabs", []):
+            self._add_slab_row(
+                float(slab.get("min_rate", 0.0)),
+                float(slab.get("max_rate", 0.0)),
+                float(slab.get("gst_rate", 0.0)),
+            )
+
+        self.tiers_table.setRowCount(0)
+        for tier in s.get("cancellation_tiers", []):
+            self._add_tier_row(
+                int(tier.get("min_days", 0)),
+                int(tier.get("max_days", 9999)),
+                float(tier.get("charge_percent", 0.0)),
+                str(tier.get("label", "")),
+            )
 
         self.terms_edit.setPlainText(s.get("terms_policy", ""))
 
@@ -541,10 +689,34 @@ class SettingsPage(QtWidgets.QWidget):
 
     def _on_save(self) -> None:
         hotel_name = self.hotel_name_edit.text().strip()
-        if not hotel_name:
-            show_error(self, "Validation Error", "Hotel Name cannot be empty.")
-            self.hotel_name_edit.setFocus()
-            return
+
+        slabs_out: list[dict[str, float]] = []
+        for r in range(self.slabs_table.rowCount()):
+            lo_w = self.slabs_table.cellWidget(r, 0)
+            hi_w = self.slabs_table.cellWidget(r, 1)
+            pct_w = self.slabs_table.cellWidget(r, 2)
+            slabs_out.append(
+                {
+                    "min_rate": lo_w.value() if isinstance(lo_w, QtWidgets.QDoubleSpinBox) else 0.0,
+                    "max_rate": hi_w.value() if isinstance(hi_w, QtWidgets.QDoubleSpinBox) else 0.0,
+                    "gst_rate": pct_w.value() if isinstance(pct_w, QtWidgets.QDoubleSpinBox) else 0.0,
+                }
+            )
+
+        tiers_out: list[dict[str, Any]] = []
+        for r in range(self.tiers_table.rowCount()):
+            lo_w = self.tiers_table.cellWidget(r, 0)
+            hi_w = self.tiers_table.cellWidget(r, 1)
+            pct_w = self.tiers_table.cellWidget(r, 2)
+            lbl_item = self.tiers_table.item(r, 3)
+            tiers_out.append(
+                {
+                    "min_days": lo_w.value() if isinstance(lo_w, QtWidgets.QSpinBox) else 0,
+                    "max_days": hi_w.value() if isinstance(hi_w, QtWidgets.QSpinBox) else 9999,
+                    "charge_percent": pct_w.value() if isinstance(pct_w, QtWidgets.QDoubleSpinBox) else 0.0,
+                    "label": lbl_item.text().strip() if lbl_item else "",
+                }
+            )
 
         settings_payload = {
             "hotel_name": hotel_name,
@@ -571,6 +743,12 @@ class SettingsPage(QtWidgets.QWidget):
             "signature_filename": self._signature_filename,
             "upi_id": self.upi_id_edit.text().strip(),
             "upi_payee_name": self.upi_payee_edit.text().strip(),
+            "setup_completed": 1,
+            "extra_bed_rate": self.extra_bed_rate_spin.value(),
+            "round_off_enabled": 1 if self.round_off_chk.isChecked() else 0,
+            "use_tariff_slabs": 1 if self.use_slabs_chk.isChecked() else 0,
+            "gst_slabs": slabs_out,
+            "cancellation_tiers": tiers_out,
         }
 
         room_types: list[dict[str, Any]] = []

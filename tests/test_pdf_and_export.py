@@ -11,12 +11,19 @@ from PIL import Image
 from PySide6 import QtCore, QtPdf, QtWidgets
 
 from app.db import Database
-from app.exporter import export_bills_to_csv, export_bills_to_excel
+from app.exporter import (
+    export_bills_to_csv,
+    export_bills_to_excel,
+    export_customers_to_csv,
+    export_customers_to_excel,
+    parse_customers_import_file,
+)
 from app.pdf_generator import (
     build_upi_uri,
     ensure_pdf_fonts,
     generate_booking_voucher_pdf,
     generate_booking_voucher_qt_pdf,
+    generate_payment_receipt_pdf,
 )
 
 
@@ -241,3 +248,68 @@ def test_pdf_unicode_classic_modern_indic_qr_signature_and_long_terms(tmp_path: 
     assert doc.load(str(qt_pdf)) == QtPdf.QPdfDocument.Error.None_
     assert doc.pageCount() >= 2
     doc.close()
+
+
+def test_services_discount_cancellation_receipt_pdf_and_customer_import_export(tmp_path: Path) -> None:
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    assert app is not None
+
+    db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+    bid = db.save_bill(
+        {
+            "invoice_no": "037-00777",
+            "status": "Cancelled",
+            "cancellation_charge": 1500.0,
+            "cancellation_note": "15-day tier",
+            "guest_name": "Meera Nair",
+            "guest_address": "MG Road",
+            "guest_state": "Kerala",
+            "booking_source": "Direct",
+            "arrival_date": "2026-12-15",
+            "departure_date": "2026-12-17",
+            "discount_type": "fixed",
+            "discount_value": 200.0,
+            "round_off_enabled": True,
+            "room_lines": [
+                {
+                    "room_type": "Suite",
+                    "hsn_code": "9963",
+                    "checkin_datetime": "2026-12-15 12:00",
+                    "checkout_datetime": "2026-12-17 10:00",
+                    "days": 2,
+                    "rate": 5000.0,
+                    "extra_bed_qty": 1,
+                    "extra_bed_rate": 500.0,
+                    "extra_bed_amount": 1000.0,
+                    "cgst_rate": 6.0,
+                    "sgst_rate": 6.0,
+                }
+            ],
+            "service_lines": [
+                {"description": "Airport Transfer", "hsn_code": "9964", "qty": 1, "rate": 800.0, "gst_rate": 5.0}
+            ],
+            "payments": [{"payment_date": "2026-12-10", "payment_type": "UPI", "amount": 3000.0}],
+        }
+    )
+    bill = db.get_bill(bid)
+    assert bill is not None
+
+    cancel_pdf = tmp_path / "cancel_voucher.pdf"
+    generate_booking_voucher_pdf(bill, db.get_settings(), cancel_pdf)
+    doc = QtPdf.QPdfDocument()
+    assert doc.load(str(cancel_pdf)) == QtPdf.QPdfDocument.Error.None_
+    assert doc.pageCount() >= 2
+    doc.close()
+
+    rcpt_pdf = tmp_path / "payment_receipt.pdf"
+    generate_payment_receipt_pdf(bill, bill["payments"][0], 1, db.get_settings(), rcpt_pdf)
+    assert doc.load(str(rcpt_pdf)) == QtPdf.QPdfDocument.Error.None_
+    assert doc.pageCount() == 1
+    doc.close()
+
+    # Customers CSV / Excel round-trip
+    custs = db.list_customers()
+    csv_c = export_customers_to_csv(custs, tmp_path / "custs.csv")
+    xlsx_c = export_customers_to_excel(custs, tmp_path / "custs.xlsx")
+    assert len(parse_customers_import_file(csv_c)) == 1
+    assert len(parse_customers_import_file(xlsx_c)) == 1

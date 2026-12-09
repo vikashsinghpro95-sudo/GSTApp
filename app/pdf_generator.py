@@ -33,6 +33,7 @@ from app.utils import (
     amount_in_words_indian,
     calculate_bill_totals,
     calculate_room_line,
+    calculate_service_line,
     format_display_date,
     format_display_datetime,
     format_inr,
@@ -573,7 +574,10 @@ def _build_styles(reg_font: str, bold_font: str) -> dict[str, ParagraphStyle]:
     }
 
 
-def _compute_lines_and_totals(bill: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, float], bool, float, float]:
+def _compute_lines_and_totals(
+    bill: dict[str, Any],
+    settings: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, float], bool, float, float]:
     gst_enabled = bool(bill.get("gst_enabled", True))
     cgst_rate_bill = float(bill.get("cgst_rate", 2.5))
     sgst_rate_bill = float(bill.get("sgst_rate", 2.5))
@@ -600,9 +604,99 @@ def _compute_lines_and_totals(bill: dict[str, Any]) -> tuple[list[dict[str, Any]
             }
         )
 
+    raw_services = bill.get("service_lines", []) or []
+    computed_services: list[dict[str, Any]] = []
+    for svc in raw_services:
+        s_gst_rate = float(svc.get("gst_rate", cgst_rate_bill + sgst_rate_bill))
+        sc = calculate_service_line(
+            qty=float(svc.get("qty", 1)),
+            rate=float(svc.get("rate", 0.0)),
+            gst_enabled=gst_enabled,
+            gst_rate=s_gst_rate,
+        )
+        computed_services.append({**svc, "gst_rate": s_gst_rate, **sc})
+
     payments = bill.get("payments", []) or []
-    totals = calculate_bill_totals(computed_lines, payments)
-    return (computed_lines, totals, gst_enabled, cgst_rate_bill, sgst_rate_bill)
+    default_ro = bool((settings or {}).get("round_off_enabled", 0))
+    round_off_enabled = bool(
+        bill["round_off_enabled"]
+        if "round_off_enabled" in bill
+        else (abs(float(bill.get("round_off", 0.0))) > 0.0001 or default_ro)
+    )
+    totals = calculate_bill_totals(
+        computed_lines,
+        payments,
+        service_lines=computed_services,
+        discount_type=str(bill.get("discount_type", "none")),
+        discount_value=float(bill.get("discount_value", 0.0)),
+        round_off_enabled=round_off_enabled,
+    )
+    return (computed_lines, computed_services, totals, gst_enabled, cgst_rate_bill, sgst_rate_bill)
+
+
+def _build_services_table(
+    service_lines: list[dict[str, Any]],
+    styles: dict[str, ParagraphStyle],
+    usable_width: float,
+    gst_enabled: bool,
+) -> Table | None:
+    if not service_lines:
+        return None
+    base_widths = [24, 196, 48, 36, 56, 56, 38, 44, 44, 62]
+    scale = usable_width / sum(base_widths)
+    col_widths = [round(w * scale, 2) for w in base_widths]
+    col_widths[-1] += round(usable_width - sum(col_widths), 2)
+
+    rows: list[list[Any]] = [
+        [Paragraph("ADDITIONAL SERVICES", styles["box_head"]), *[""] * 9],
+        [
+            Paragraph("No", styles["th_center"]),
+            Paragraph("Description", styles["th_left"]),
+            Paragraph("SAC/HSN", styles["th_center"]),
+            Paragraph("Qty", styles["th_center"]),
+            Paragraph("Rate", styles["th_right"]),
+            Paragraph("Amount", styles["th_right"]),
+            Paragraph("GST %", styles["th_center"]),
+            Paragraph("CGST", styles["th_right"]),
+            Paragraph("SGST", styles["th_right"]),
+            Paragraph("Total", styles["th_right"]),
+        ],
+    ]
+    for idx, svc in enumerate(service_lines, start=1):
+        g_rate = f"{float(svc.get('gst_rate', 0.0)):g}%" if gst_enabled else "0%"
+        rows.append(
+            [
+                Paragraph(str(idx), styles["td_center"]),
+                _text_flowable(svc.get("description") or "-", styles["td_left"], col_widths[1] - 4),
+                Paragraph(_esc(svc.get("hsn_code") or "9963"), styles["td_center"]),
+                Paragraph(_fmt_days(float(svc.get("qty", 1))), styles["td_center"]),
+                Paragraph(format_inr(float(svc.get("rate", 0.0))), styles["td_right"]),
+                Paragraph(format_inr(float(svc.get("amount", 0.0))), styles["td_right"]),
+                Paragraph(g_rate, styles["td_center"]),
+                Paragraph(format_inr(float(svc.get("cgst_amount", 0.0))), styles["td_right"]),
+                Paragraph(format_inr(float(svc.get("sgst_amount", 0.0))), styles["td_right"]),
+                Paragraph(format_inr(float(svc.get("line_total", 0.0))), styles["td_right_bold"]),
+            ]
+        )
+
+    tbl = Table(rows, colWidths=col_widths, repeatRows=2)
+    tbl.setStyle(
+        TableStyle(
+            [
+                ("BOX", (0, 0), (-1, -1), 0.75, BORDER_STRONG),
+                ("INNERGRID", (0, 1), (-1, -1), 0.4, BORDER_COLOR),
+                ("SPAN", (0, 0), (-1, 0)),
+                ("BACKGROUND", (0, 0), (-1, 0), HEADER_BG),
+                ("BACKGROUND", (0, 1), (-1, 1), ALT_ROW_BG),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 3),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+                ("TOPPADDING", (0, 0), (-1, -1), 3),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ]
+        )
+    )
+    return tbl
 
 
 def _build_signature_block(
@@ -814,13 +908,15 @@ def _build_classic_page1(
         hotel_center_block.append(Paragraph("<br/>".join(center_meta), styles["hotel_meta_center"]))
 
     inv_date_disp = format_display_date(str(bill.get("bill_date", "")))
+    is_cancelled = str(bill.get("status", "")).strip() == "Cancelled"
+    voucher_heading = "CANCELLATION VOUCHER" if is_cancelled else "BOOKING VOUCHER"
     title_badge = Table(
         [
-            [Paragraph("BOOKING VOUCHER", styles["voucher_title"])],
+            [Paragraph(voucher_heading, styles["voucher_title"])],
             [Paragraph(f"SAC: {_esc(hsn_default)}", styles["voucher_sub"])],
             [Paragraph(f"Date: {_esc(inv_date_disp)}", styles["voucher_sub"])],
         ],
-        colWidths=[126],
+        colWidths=[132],
     )
     title_badge.setStyle(
         TableStyle(
@@ -873,6 +969,13 @@ def _build_classic_page1(
         [Paragraph("Contact", styles["label"]), Paragraph(_esc(bill.get("guest_contact") or "-"), styles["value"])],
         [Paragraph("Email", styles["label"]), Paragraph(_esc(bill.get("guest_email") or "-"), styles["value"])],
     ]
+    addr_state = ", ".join(
+        p for p in [str(bill.get("guest_address") or "").strip(), str(bill.get("guest_state") or "").strip()] if p
+    )
+    if addr_state:
+        guest_rows.append(
+            [Paragraph("Address", styles["label"]), _text_flowable(addr_state, styles["value"], left_w - 86)]
+        )
     guest_inner = Table(guest_rows, colWidths=[66, left_w - 78])
     guest_inner.setStyle(
         TableStyle(
@@ -894,6 +997,10 @@ def _build_classic_page1(
         [Paragraph("Departure", styles["label"]), Paragraph(_esc(format_display_date(str(bill.get("departure_date", "")))), styles["value"])],
         [Paragraph("Total Person", styles["label"]), Paragraph(str(bill.get("total_persons", 1)), styles["value"])],
     ]
+    if str(bill.get("booking_source") or "").strip():
+        invoice_rows.append(
+            [Paragraph("Source", styles["label"]), Paragraph(_esc(bill.get("booking_source")), styles["value"])]
+        )
     invoice_inner = Table(invoice_rows, colWidths=[72, right_w - 84])
     invoice_inner.setStyle(
         TableStyle(
@@ -928,7 +1035,7 @@ def _build_classic_page1(
     story.append(Spacer(1, 6))
 
     # 3. Classic Room Table (16 columns with 2-row grouped header, repeating across pages!)
-    computed_lines, totals, gst_enabled, _, _ = _compute_lines_and_totals(bill)
+    computed_lines, computed_services, totals, gst_enabled, _, _ = _compute_lines_and_totals(bill, settings)
     base_widths = [18, 62, 28, 44, 44, 21, 38, 43, 30, 36, 44, 24, 34, 24, 34, 45]
     scale = usable_width / sum(base_widths)
     col_widths = [round(w * scale, 2) for w in base_widths]
@@ -962,7 +1069,7 @@ def _build_classic_page1(
         "",
         "",
         "",
-        Paragraph("Qty", styles["th_center"]),
+        Paragraph("Price", styles["th_center"]),
         Paragraph("Amt", styles["th_right"]),
         "",
         Paragraph("Rate", styles["th_center"]),
@@ -975,6 +1082,10 @@ def _build_classic_page1(
     room_data: list[list[Any]] = [hdr_row1, hdr_row2]
     sum_amount = 0.0
     sum_bed = 0.0
+    sum_room_taxable = 0.0
+    sum_room_cgst = 0.0
+    sum_room_sgst = 0.0
+    sum_room_total = 0.0
 
     for idx, line in enumerate(computed_lines, start=1):
         ci_d, ci_t = format_display_datetime(str(line.get("checkin_datetime", "")))
@@ -984,9 +1095,16 @@ def _build_classic_page1(
 
         amt = float(line.get("amount", 0.0))
         bed_qty = int(line.get("extra_bed_qty", 0))
+        bed_rate = float(line.get("extra_bed_rate", 0.0))
         bed_amt = float(line.get("extra_bed_amount", 0.0))
+        bed_price_disp = format_inr(bed_rate) if bed_rate > 0 else (f"x{bed_qty}" if bed_qty else "0")
+
         sum_amount += amt
         sum_bed += bed_amt
+        sum_room_taxable += float(line.get("taxable_amount", 0.0))
+        sum_room_cgst += float(line.get("cgst_amount", 0.0))
+        sum_room_sgst += float(line.get("sgst_amount", 0.0))
+        sum_room_total += float(line.get("line_total", 0.0))
 
         cg_r = f"{line['cgst_rate']:g}%" if gst_enabled else "0%"
         sg_r = f"{line['sgst_rate']:g}%" if gst_enabled else "0%"
@@ -1001,7 +1119,7 @@ def _build_classic_page1(
                 Paragraph(_fmt_days(float(line.get("days", 1))), styles["td_center"]),
                 Paragraph(format_inr(float(line.get("rate", 0.0))), styles["td_right"]),
                 Paragraph(format_inr(amt), styles["td_right"]),
-                Paragraph(str(bed_qty), styles["td_center"]),
+                Paragraph(bed_price_disp, styles["td_center"]),
                 Paragraph(format_inr(bed_amt), styles["td_right"]),
                 Paragraph(format_inr(float(line.get("taxable_amount", 0.0))), styles["td_right"]),
                 Paragraph(cg_r, styles["td_center"]),
@@ -1015,7 +1133,6 @@ def _build_classic_page1(
     if not computed_lines:
         room_data.append([Paragraph("No room lines added", styles["muted_center"])] + [""] * 15)
 
-    # Total row
     room_data.append(
         [
             Paragraph("<b>Total</b>", styles["td_left"]),
@@ -1028,12 +1145,12 @@ def _build_classic_page1(
             Paragraph(format_inr(sum_amount), styles["td_right_bold"]),
             "",
             Paragraph(format_inr(sum_bed), styles["td_right_bold"]),
-            Paragraph(format_inr(totals["total_before_tax"]), styles["td_right_bold"]),
+            Paragraph(format_inr(sum_room_taxable), styles["td_right_bold"]),
             "",
-            Paragraph(format_inr(totals["total_cgst"]), styles["td_right_bold"]),
+            Paragraph(format_inr(sum_room_cgst), styles["td_right_bold"]),
             "",
-            Paragraph(format_inr(totals["total_sgst"]), styles["td_right_bold"]),
-            Paragraph(format_inr(totals["grand_total"]), styles["td_right_bold"]),
+            Paragraph(format_inr(sum_room_sgst), styles["td_right_bold"]),
+            Paragraph(format_inr(sum_room_total), styles["td_right_bold"]),
         ]
     )
 
@@ -1071,9 +1188,17 @@ def _build_classic_page1(
     story.append(room_table)
     story.append(Spacer(1, 6))
 
+    svc_table = _build_services_table(computed_services, styles, usable_width, gst_enabled)
+    if svc_table is not None:
+        story.append(svc_table)
+        story.append(Spacer(1, 6))
+
     # 4. Meal Plan & Notes (left) + Totals (right) + Amount in Words + E.&O.E.
     meal_plan = str(bill.get("meal_plan") or "-").strip()
     notes = str(bill.get("notes") or "-").strip()
+    if is_cancelled and float(bill.get("cancellation_charge", 0.0)) > 0:
+        c_note = str(bill.get("cancellation_note") or "").strip()
+        notes = f"Cancellation Charge: ₹ {format_inr(float(bill['cancellation_charge']))}" + (f" ({c_note})" if c_note else "") + (f"\n{notes}" if notes != "-" else "")
     words = amount_in_words_indian(totals["grand_total"])
 
     left_sum_w = usable_width * 0.56
@@ -1098,12 +1223,30 @@ def _build_classic_page1(
         )
     )
 
-    totals_inner = Table(
+    totals_rows = []
+    if totals["discount_amount"] > 0:
+        totals_rows.append(
+            [Paragraph("Sub-Total", styles["value"]), Paragraph(f"₹ {format_inr(totals['subtotal_before_discount'])}", styles["td_right"])]
+        )
+        totals_rows.append(
+            [Paragraph("Discount", styles["value"]), Paragraph(f"- ₹ {format_inr(totals['discount_amount'])}", styles["td_right"])]
+        )
+    totals_rows.extend(
         [
             [Paragraph("Total Amount Before Tax", styles["value"]), Paragraph(f"₹ {format_inr(totals['total_before_tax'])}", styles["td_right"])],
             [Paragraph("Tax Amount: GST", styles["value"]), Paragraph(f"₹ {format_inr(totals['gst_amount'])}", styles["td_right"])],
-            [Paragraph("<b>Grand Total</b>", styles["value_bold"]), Paragraph(f"<b>₹ {format_inr(totals['grand_total'])}</b>", styles["td_right_bold"])],
-        ],
+        ]
+    )
+    if abs(totals["round_off"]) > 0.0001:
+        sign = "+" if totals["round_off"] >= 0 else "-"
+        totals_rows.append(
+            [Paragraph("Round Off", styles["value"]), Paragraph(f"{sign} ₹ {format_inr(abs(totals['round_off']))}", styles["td_right"])]
+        )
+    totals_rows.append(
+        [Paragraph("<b>Grand Total</b>", styles["value_bold"]), Paragraph(f"<b>₹ {format_inr(totals['grand_total'])}</b>", styles["td_right_bold"])]
+    )
+    totals_inner = Table(
+        totals_rows,
         colWidths=[right_sum_w * 0.56 - 4, right_sum_w * 0.44 - 4],
     )
     totals_inner.setStyle(
@@ -1196,9 +1339,11 @@ def _build_modern_page1(
         hotel_block.append(Paragraph("<br/>".join(hotel_info_parts), styles["hotel_meta"]))
 
     inv_date_disp = format_display_date(str(bill.get("bill_date", "")))
+    is_cancelled = str(bill.get("status", "")).strip() == "Cancelled"
+    voucher_heading = "CANCELLATION VOUCHER" if is_cancelled else "BOOKING VOUCHER"
     title_badge = Table(
         [
-            [Paragraph("BOOKING VOUCHER", styles["voucher_title"])],
+            [Paragraph(voucher_heading, styles["voucher_title"])],
             [Paragraph(f"SAC / HSN: {_esc(hsn_default)} | {inv_date_disp}", styles["voucher_sub"])],
         ],
         colWidths=[136],
@@ -1315,7 +1460,7 @@ def _build_modern_page1(
     story.append(info_box)
     story.append(Spacer(1, 7))
 
-    computed_lines, totals, gst_enabled, cgst_rate_bill, sgst_rate_bill = _compute_lines_and_totals(bill)
+    computed_lines, computed_services, totals, gst_enabled, cgst_rate_bill, sgst_rate_bill = _compute_lines_and_totals(bill, settings)
     base_widths = [78, 28, 49, 49, 23, 44, 48, 22, 36, 48, 37, 37, 56]
     scale = usable_width / sum(base_widths)
     col_widths = [round(w * scale, 2) for w in base_widths]
@@ -1384,10 +1529,10 @@ def _build_modern_page1(
             Paragraph(format_inr(sum_amount), styles["td_right_bold"]),
             "",
             Paragraph(format_inr(sum_bed_amt), styles["td_right_bold"]),
-            Paragraph(format_inr(totals["total_before_tax"]), styles["td_right_bold"]),
-            Paragraph(format_inr(totals["total_cgst"]), styles["td_right_bold"]),
-            Paragraph(format_inr(totals["total_sgst"]), styles["td_right_bold"]),
-            Paragraph(format_inr(totals["grand_total"]), styles["td_right_bold"]),
+            Paragraph(format_inr(sum(l["taxable_amount"] for l in computed_lines)), styles["td_right_bold"]),
+            Paragraph(format_inr(sum(l["cgst_amount"] for l in computed_lines)), styles["td_right_bold"]),
+            Paragraph(format_inr(sum(l["sgst_amount"] for l in computed_lines)), styles["td_right_bold"]),
+            Paragraph(format_inr(sum(l["line_total"] for l in computed_lines)), styles["td_right_bold"]),
         ]
     )
 
@@ -1417,8 +1562,16 @@ def _build_modern_page1(
     story.append(room_table)
     story.append(Spacer(1, 7))
 
+    svc_table = _build_services_table(computed_services, styles, usable_width, gst_enabled)
+    if svc_table is not None:
+        story.append(svc_table)
+        story.append(Spacer(1, 7))
+
     meal_plan = str(bill.get("meal_plan") or "-").strip()
     notes = str(bill.get("notes") or "-").strip()
+    if is_cancelled and float(bill.get("cancellation_charge", 0.0)) > 0:
+        c_note = str(bill.get("cancellation_note") or "").strip()
+        notes = f"Cancellation Charge: ₹ {format_inr(float(bill['cancellation_charge']))}" + (f" ({c_note})" if c_note else "") + (f"\n{notes}" if notes != "-" else "")
     amount_words = amount_in_words_indian(totals["grand_total"])
 
     left_summary_w = usable_width * 0.58
@@ -1447,13 +1600,30 @@ def _build_modern_page1(
 
     cgst_lbl = f"CGST ({cgst_rate_bill:g}%)" if gst_enabled else "CGST (Off)"
     sgst_lbl = f"SGST ({sgst_rate_bill:g}%)" if gst_enabled else "SGST (Off)"
-    totals_rows = [
-        [Paragraph("Total Before Tax", styles["value"]), Paragraph(f"₹ {format_inr(totals['total_before_tax'])}", styles["td_right"])],
-        [Paragraph(cgst_lbl, styles["value"]), Paragraph(f"₹ {format_inr(totals['total_cgst'])}", styles["td_right"])],
-        [Paragraph(sgst_lbl, styles["value"]), Paragraph(f"₹ {format_inr(totals['total_sgst'])}", styles["td_right"])],
-        [Paragraph("Total GST Amount", styles["value_bold"]), Paragraph(f"₹ {format_inr(totals['gst_amount'])}", styles["td_right_bold"])],
-        [Paragraph("<b>Grand Total</b>", styles["value_bold"]), Paragraph(f"<b>₹ {format_inr(totals['grand_total'])}</b>", styles["td_right_bold"])],
-    ]
+    totals_rows: list[list[Any]] = []
+    if totals["discount_amount"] > 0:
+        totals_rows.append(
+            [Paragraph("Sub-Total", styles["value"]), Paragraph(f"₹ {format_inr(totals['subtotal_before_discount'])}", styles["td_right"])]
+        )
+        totals_rows.append(
+            [Paragraph("Discount", styles["value"]), Paragraph(f"- ₹ {format_inr(totals['discount_amount'])}", styles["td_right"])]
+        )
+    totals_rows.extend(
+        [
+            [Paragraph("Total Before Tax", styles["value"]), Paragraph(f"₹ {format_inr(totals['total_before_tax'])}", styles["td_right"])],
+            [Paragraph(cgst_lbl, styles["value"]), Paragraph(f"₹ {format_inr(totals['total_cgst'])}", styles["td_right"])],
+            [Paragraph(sgst_lbl, styles["value"]), Paragraph(f"₹ {format_inr(totals['total_sgst'])}", styles["td_right"])],
+            [Paragraph("Total GST Amount", styles["value_bold"]), Paragraph(f"₹ {format_inr(totals['gst_amount'])}", styles["td_right_bold"])],
+        ]
+    )
+    if abs(totals["round_off"]) > 0.0001:
+        sign = "+" if totals["round_off"] >= 0 else "-"
+        totals_rows.append(
+            [Paragraph("Round Off", styles["value"]), Paragraph(f"{sign} ₹ {format_inr(abs(totals['round_off']))}", styles["td_right"])]
+        )
+    totals_rows.append(
+        [Paragraph("<b>Grand Total</b>", styles["value_bold"]), Paragraph(f"<b>₹ {format_inr(totals['grand_total'])}</b>", styles["td_right_bold"])]
+    )
     totals_inner = Table(totals_rows, colWidths=[right_summary_w * 0.52 - 6, right_summary_w * 0.48 - 6])
     totals_inner.setStyle(
         TableStyle(
@@ -1589,7 +1759,7 @@ def generate_booking_voucher_qt_pdf(
 
     dest = Path(output_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    computed_lines, totals, gst_enabled, _, _ = _compute_lines_and_totals(bill)
+    computed_lines, _computed_services, totals, gst_enabled, _, _ = _compute_lines_and_totals(bill, settings)
     hotel_name = escape(str(settings.get("hotel_name", "Hotel")))
     inv_no = escape(str(bill.get("invoice_no", "")))
     guest_name = escape(str(bill.get("guest_name", "")))
@@ -1632,4 +1802,104 @@ def generate_booking_voucher_qt_pdf(
     doc = QtGui.QTextDocument()
     doc.setHtml(html)
     doc.print_(printer)
+    return dest
+
+
+def generate_payment_receipt_pdf(
+    bill: dict[str, Any],
+    payment: dict[str, Any],
+    payment_index: int,
+    settings: dict[str, Any],
+    output_path: Path | str,
+) -> Path:
+    """Generate a single-payment Payment Receipt PDF."""
+    reg_font, bold_font = ensure_pdf_fonts()
+    styles = _build_styles(reg_font, bold_font)
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    usable_width = A4[0] - 32.0
+
+    doc = SimpleDocTemplate(
+        str(dest),
+        pagesize=A4,
+        leftMargin=16,
+        rightMargin=16,
+        topMargin=24,
+        bottomMargin=34,
+        title=f"Payment Receipt - {bill.get('invoice_no', '')}",
+        author=settings.get("hotel_name", "HotelBilling"),
+    )
+
+    hotel_name = str(settings.get("hotel_name", "")).strip() or "Hotel"
+    address = str(settings.get("address", "")).strip()
+    phones = str(settings.get("phones", "")).strip()
+    logo_img = _image_from_bytes(settings.get("logo_data"), max_w=76.0, max_h=48.0)
+
+    header_block: list[Any] = [
+        _text_flowable(hotel_name, styles["hotel_name"], usable_width - 210, bold=True)
+    ]
+    if address or phones:
+        meta = " | ".join(p for p in [address.replace("\n", ", "), phones] if p)
+        header_block.append(Paragraph(_esc(meta), styles["hotel_meta"]))
+
+    badge = Table([[Paragraph("PAYMENT RECEIPT", styles["voucher_title"])]], colWidths=[132])
+    badge.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (0, 0), NAVY),
+                ("TOPPADDING", (0, 0), (0, 0), 7),
+                ("BOTTOMPADDING", (0, 0), (0, 0), 7),
+            ]
+        )
+    )
+    hdr_cells = [logo_img if logo_img is not None else "", header_block, badge]
+    hdr = Table([hdr_cells], colWidths=[84, usable_width - 84 - 136, 136])
+    hdr.setStyle(
+        TableStyle(
+            [
+                ("BOX", (0, 0), (-1, -1), 0.8, BORDER_STRONG),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+
+    amt = float(payment.get("amount", 0.0))
+    receipt_no = f"{bill.get('invoice_no', '')}-R{payment_index}"
+    body_rows = [
+        [Paragraph("Receipt No", styles["label"]), Paragraph(_esc(receipt_no), styles["value_bold"])],
+        [Paragraph("Invoice No", styles["label"]), Paragraph(_esc(bill.get("invoice_no", "")), styles["value_bold"])],
+        [Paragraph("Received From", styles["label"]), _text_flowable(bill.get("guest_name", "-"), styles["value_bold"], usable_width - 140, bold=True)],
+        [Paragraph("Payment Date", styles["label"]), Paragraph(_esc(format_display_date(str(payment.get("payment_date", "")))), styles["value"])],
+        [Paragraph("Payment Mode", styles["label"]), Paragraph(_esc(payment.get("payment_type", "Cash")), styles["value"])],
+        [Paragraph("Amount Received", styles["label"]), Paragraph(f"<b>₹ {format_inr(amt)}</b>", styles["value_bold"])],
+        [Paragraph("Amount in Words", styles["label"]), Paragraph(_esc(amount_in_words_indian(amt)), styles["words"])],
+        [Paragraph("Invoice Grand Total", styles["label"]), Paragraph(f"₹ {format_inr(float(bill.get('grand_total', 0.0)))}", styles["value"])],
+        [Paragraph("Remaining Balance", styles["label"]), Paragraph(f"<b>₹ {format_inr(float(bill.get('balance_due', 0.0)))}</b>", styles["value_bold"])],
+    ]
+    body_tbl = Table(body_rows, colWidths=[125, usable_width - 125])
+    body_tbl.setStyle(
+        TableStyle(
+            [
+                ("BOX", (0, 0), (-1, -1), 0.75, BORDER_STRONG),
+                ("INNERGRID", (0, 0), (-1, -1), 0.4, BORDER_COLOR),
+                ("BACKGROUND", (0, 5), (-1, 5), HEADER_BG),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ]
+        )
+    )
+    sig_tbl = _build_signature_block(hotel_name, settings, styles, usable_width, classic_labels=True)
+
+    story = [hdr, Spacer(1, 10), body_tbl, Spacer(1, 14), sig_tbl]
+    doc.build(
+        story,
+        onFirstPage=lambda c, d: _draw_page_footer(c, d, hotel_name, str(bill.get("invoice_no", "")), str(settings.get("footer_text", "E. & O.E."))),
+    )
     return dest

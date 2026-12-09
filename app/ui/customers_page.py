@@ -1,14 +1,22 @@
-"""Customers management screen (search, add, edit, delete)."""
+"""Customers management screen (search, add, edit, delete, merge duplicates, CSV/Excel import/export)."""
 
 from __future__ import annotations
 
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from app.db import Database
-from app.ui.widgets import SectionCard, confirm_action, show_error
-from app.utils import format_inr
+from app.exporter import (
+    export_customers_to_csv,
+    export_customers_to_excel,
+    parse_customers_import_file,
+)
+from app.ui.setup_wizard import MergeCustomersDialog
+from app.ui.widgets import SectionCard, confirm_action, show_error, show_info
+from app.utils import format_inr, validate_gstin
 
 
 class CustomerDialog(QtWidgets.QDialog):
@@ -21,7 +29,7 @@ class CustomerDialog(QtWidgets.QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Edit Customer" if customer else "Add Customer")
-        self.setMinimumWidth(420)
+        self.setMinimumWidth(460)
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 16)
@@ -36,10 +44,15 @@ class CustomerDialog(QtWidgets.QDialog):
         self.company_edit.setPlaceholderText("Company / Organization")
         self.gstin_edit = QtWidgets.QLineEdit(self)
         self.gstin_edit.setPlaceholderText("e.g. 27ABCDE1234F1Z5")
+        self.gstin_edit.textChanged.connect(self._on_gstin_changed)
         self.contact_edit = QtWidgets.QLineEdit(self)
         self.contact_edit.setPlaceholderText("Phone / Mobile number")
         self.email_edit = QtWidgets.QLineEdit(self)
         self.email_edit.setPlaceholderText("guest@example.com")
+        self.address_edit = QtWidgets.QLineEdit(self)
+        self.address_edit.setPlaceholderText("Street / City (optional)")
+        self.state_edit = QtWidgets.QLineEdit(self)
+        self.state_edit.setPlaceholderText("State (auto-filled from GSTIN)")
 
         if customer:
             self.name_edit.setText(customer.get("name", ""))
@@ -47,12 +60,16 @@ class CustomerDialog(QtWidgets.QDialog):
             self.gstin_edit.setText(customer.get("gstin", ""))
             self.contact_edit.setText(customer.get("contact", ""))
             self.email_edit.setText(customer.get("email", ""))
+            self.address_edit.setText(customer.get("address", ""))
+            self.state_edit.setText(customer.get("state", ""))
 
         form.addRow("Guest Name *", self.name_edit)
         form.addRow("Company", self.company_edit)
         form.addRow("Guest GSTIN", self.gstin_edit)
         form.addRow("Contact", self.contact_edit)
         form.addRow("Email", self.email_edit)
+        form.addRow("Address", self.address_edit)
+        form.addRow("State", self.state_edit)
         layout.addLayout(form)
 
         buttons = QtWidgets.QHBoxLayout()
@@ -65,6 +82,11 @@ class CustomerDialog(QtWidgets.QDialog):
         buttons.addWidget(cancel_btn)
         buttons.addWidget(save_btn)
         layout.addLayout(buttons)
+
+    def _on_gstin_changed(self, text: str) -> None:
+        _, state_name, _ = validate_gstin(text)
+        if state_name:
+            self.state_edit.setText(state_name)
 
     def _on_accept(self) -> None:
         if not self.name_edit.text().strip():
@@ -80,17 +102,20 @@ class CustomerDialog(QtWidgets.QDialog):
             "gstin": self.gstin_edit.text().strip().upper(),
             "contact": self.contact_edit.text().strip(),
             "email": self.email_edit.text().strip(),
+            "address": self.address_edit.text().strip(),
+            "state": self.state_edit.text().strip(),
         }
 
 
 class CustomersPage(QtWidgets.QWidget):
-    """Saved customers directory with search, add, edit, and delete."""
+    """Saved customers directory with search, CRUD, merge duplicates, and CSV/Excel import/export."""
 
     data_changed = QtCore.Signal()
 
     def __init__(self, db: Database, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self.db = db
+        self._current_customers: list[dict[str, Any]] = []
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -113,9 +138,23 @@ class CustomersPage(QtWidgets.QWidget):
         header.addLayout(title_box)
         header.addStretch(1)
 
+        merge_btn = QtWidgets.QPushButton("Merge Duplicates...", self)
+        merge_btn.clicked.connect(self._on_merge_duplicates)
+        imp_btn = QtWidgets.QPushButton("Import CSV/Excel...", self)
+        imp_btn.clicked.connect(self._on_import)
+        exp_csv_btn = QtWidgets.QPushButton("Export CSV", self)
+        exp_csv_btn.clicked.connect(self._on_export_csv)
+        exp_xlsx_btn = QtWidgets.QPushButton("Export Excel", self)
+        exp_xlsx_btn.clicked.connect(self._on_export_excel)
+
         add_btn = QtWidgets.QPushButton("+ Add Customer", self)
         add_btn.setProperty("variant", "primary")
         add_btn.clicked.connect(self._on_add)
+
+        header.addWidget(merge_btn)
+        header.addWidget(imp_btn)
+        header.addWidget(exp_csv_btn)
+        header.addWidget(exp_xlsx_btn)
         header.addWidget(add_btn)
         root.addLayout(header)
 
@@ -125,7 +164,7 @@ class CustomersPage(QtWidgets.QWidget):
         toolbar = QtWidgets.QHBoxLayout()
         toolbar.setSpacing(8)
         self.search_edit = QtWidgets.QLineEdit(self)
-        self.search_edit.setPlaceholderText("Search by name, phone, company, GSTIN, or email...")
+        self.search_edit.setPlaceholderText("Search by name, phone, company, GSTIN, state, or email...")
         self.search_edit.textChanged.connect(self.refresh)
 
         self.edit_btn = QtWidgets.QPushButton("Edit Selected", self)
@@ -140,9 +179,9 @@ class CustomersPage(QtWidgets.QWidget):
         card.main_layout.addLayout(toolbar)
 
         # Table
-        self.table = QtWidgets.QTableWidget(0, 7, self)
+        self.table = QtWidgets.QTableWidget(0, 8, self)
         self.table.setHorizontalHeaderLabels(
-            ["Guest Name", "Company", "Contact", "Email", "GSTIN", "Bills", "Total Billed"]
+            ["Guest Name", "Company", "Contact", "Email", "GSTIN", "State", "Bills", "Total Billed"]
         )
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
@@ -154,8 +193,8 @@ class CustomersPage(QtWidgets.QWidget):
 
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(5, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(6, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(7, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
         card.main_layout.addWidget(self.table, 1)
 
         self.count_lbl = QtWidgets.QLabel("0 customer(s)", self)
@@ -182,6 +221,7 @@ class CustomersPage(QtWidgets.QWidget):
 
     def refresh(self) -> None:
         customers = self.db.list_customers(self.search_edit.text())
+        self._current_customers = customers
         self.table.setRowCount(0)
         for idx, c in enumerate(customers):
             self.table.insertRow(idx)
@@ -200,8 +240,9 @@ class CustomersPage(QtWidgets.QWidget):
             self.table.setItem(idx, 2, QtWidgets.QTableWidgetItem(c.get("contact", "")))
             self.table.setItem(idx, 3, QtWidgets.QTableWidgetItem(c.get("email", "")))
             self.table.setItem(idx, 4, QtWidgets.QTableWidgetItem(c.get("gstin", "")))
-            self.table.setItem(idx, 5, bills_item)
-            self.table.setItem(idx, 6, total_item)
+            self.table.setItem(idx, 5, QtWidgets.QTableWidgetItem(c.get("state", "")))
+            self.table.setItem(idx, 6, bills_item)
+            self.table.setItem(idx, 7, total_item)
 
         self.count_lbl.setText(f"{len(customers)} customer(s)")
         self._update_buttons()
@@ -242,3 +283,66 @@ class CustomersPage(QtWidgets.QWidget):
             self.db.delete_customer(cid)
             self.refresh()
             self.data_changed.emit()
+
+    def _on_merge_duplicates(self) -> None:
+        dlg = MergeCustomersDialog(self.db, parent=self)
+        dlg.exec()
+        if dlg.merged_any:
+            self.refresh()
+            self.data_changed.emit()
+
+    def _on_import(self) -> None:
+        src, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Import Customers",
+            "",
+            "CSV or Excel (*.csv *.xlsx)",
+        )
+        if not src:
+            return
+        try:
+            items = parse_customers_import_file(Path(src))
+        except Exception as exc:
+            show_error(self, "Import Failed", str(exc))
+            return
+        count = 0
+        for cust in items:
+            self.db.save_customer(cust)
+            count += 1
+        self.refresh()
+        self.data_changed.emit()
+        show_info(self, "Import Complete", f"Imported {count} customer(s).")
+
+    def _on_export_csv(self) -> None:
+        if not self._current_customers:
+            show_error(self, "Nothing to Export", "No customers available to export.")
+            return
+        dest, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export Customers to CSV",
+            f"customers_{datetime.now().strftime('%Y%m%d')}.csv",
+            "CSV File (*.csv)",
+        )
+        if not dest:
+            return
+        if not dest.lower().endswith(".csv"):
+            dest += ".csv"
+        export_customers_to_csv(self._current_customers, Path(dest))
+        show_info(self, "Export Complete", f"Exported {len(self._current_customers)} customer(s).")
+
+    def _on_export_excel(self) -> None:
+        if not self._current_customers:
+            show_error(self, "Nothing to Export", "No customers available to export.")
+            return
+        dest, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export Customers to Excel",
+            f"customers_{datetime.now().strftime('%Y%m%d')}.xlsx",
+            "Excel Workbook (*.xlsx)",
+        )
+        if not dest:
+            return
+        if not dest.lower().endswith(".xlsx"):
+            dest += ".xlsx"
+        export_customers_to_excel(self._current_customers, Path(dest))
+        show_info(self, "Export Complete", f"Exported {len(self._current_customers)} customer(s).")

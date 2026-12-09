@@ -1,14 +1,73 @@
-"""Formatting, Indian currency/words, date math, and billing calculation utilities."""
+"""Formatting, Indian currency/words, GSTIN/contact validation, slabs, and billing math."""
 
 from __future__ import annotations
 
-import re
 from datetime import date, datetime
-from typing import Iterable, Mapping, Any
+from decimal import Decimal, ROUND_HALF_UP
+import re
+from typing import Any, Iterable, Mapping
+from urllib.parse import urlencode
 
 BILL_STATUSES = ("Draft", "Confirmed", "Checked-in", "Checked-out", "Cancelled")
 _INVOICE_NO_RE = re.compile(r"^[A-Za-z0-9/-]{1,16}$")
+_GSTIN_RE = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")
+_GSTIN_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_PHONE_RE = re.compile(r"^[0-9+\-\s()]{7,18}$")
 
+INDIAN_STATE_CODES: dict[str, str] = {
+    "01": "Jammu & Kashmir",
+    "02": "Himachal Pradesh",
+    "03": "Punjab",
+    "04": "Chandigarh",
+    "05": "Uttarakhand",
+    "06": "Haryana",
+    "07": "Delhi",
+    "08": "Rajasthan",
+    "09": "Uttar Pradesh",
+    "10": "Bihar",
+    "11": "Sikkim",
+    "12": "Arunachal Pradesh",
+    "13": "Nagaland",
+    "14": "Manipur",
+    "15": "Mizoram",
+    "16": "Tripura",
+    "17": "Meghalaya",
+    "18": "Assam",
+    "19": "West Bengal",
+    "20": "Jharkhand",
+    "21": "Odisha",
+    "22": "Chhattisgarh",
+    "23": "Madhya Pradesh",
+    "24": "Gujarat",
+    "25": "Daman & Diu",
+    "26": "Dadra & Nagar Haveli and Daman & Diu",
+    "27": "Maharashtra",
+    "28": "Andhra Pradesh (Old)",
+    "29": "Karnataka",
+    "30": "Goa",
+    "31": "Lakshadweep",
+    "32": "Kerala",
+    "33": "Tamil Nadu",
+    "34": "Puducherry",
+    "35": "Andaman & Nicobar Islands",
+    "36": "Telangana",
+    "37": "Andhra Pradesh",
+    "38": "Ladakh",
+    "97": "Other Territory",
+}
+
+DEFAULT_GST_SLABS: list[dict[str, float]] = [
+    {"min_rate": 0.0, "max_rate": 1000.0, "gst_rate": 0.0},
+    {"min_rate": 1000.01, "max_rate": 7500.0, "gst_rate": 12.0},
+    {"min_rate": 7500.01, "max_rate": 9999999.0, "gst_rate": 18.0},
+]
+
+DEFAULT_CANCELLATION_TIERS: list[dict[str, Any]] = [
+    {"min_days": 31, "max_days": 9999, "charge_percent": 0.0, "label": "More than 30 days prior (Free)"},
+    {"min_days": 15, "max_days": 30, "charge_percent": 50.0, "label": "15 to 30 days prior (50%)"},
+    {"min_days": 0, "max_days": 14, "charge_percent": 100.0, "label": "Less than 15 days prior (100%)"},
+]
 
 _ONES = [
     "",
@@ -47,6 +106,19 @@ _TENS = [
 ]
 
 
+def _dec(val: Any) -> Decimal:
+    return Decimal(str(val if val not in (None, "") else 0))
+
+
+def round_money(val: Any) -> float:
+    """Round monetary amount cleanly to 2 decimal places using ROUND_HALF_UP."""
+    return float(_dec(val).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _round_dec(val: Decimal) -> Decimal:
+    return val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
 def _two_digits_words(n: int) -> str:
     if n <= 0:
         return ""
@@ -72,8 +144,6 @@ def integer_to_indian_words(n: int) -> str:
         return "Zero"
 
     parts: list[str] = []
-
-    # Handle numbers >= 100 Crore cleanly if ever encountered
     crore, rem = divmod(n, 10_000_000)
     if crore:
         if crore >= 100:
@@ -97,8 +167,8 @@ def integer_to_indian_words(n: int) -> str:
 
 def amount_in_words_indian(amount: float) -> str:
     """Format an INR amount in words, e.g. 'Rupees Twenty Eight Thousand Three Hundred Fifty Only'."""
-    is_negative = amount < 0
-    total_paise = int(round(abs(float(amount)) * 100))
+    is_negative = _dec(amount) < 0
+    total_paise = int((abs(_dec(amount)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     rupees, paise = divmod(total_paise, 100)
 
     prefix = "Minus " if is_negative and total_paise > 0 else ""
@@ -112,11 +182,12 @@ def amount_in_words_indian(amount: float) -> str:
 
 def format_inr(amount: float, decimals: int = 2) -> str:
     """Format a number using Indian digit grouping (1,28,350.00)."""
-    val = round(float(amount), decimals)
-    if abs(val) < (0.5 * (10 ** -decimals)):
-        val = 0.0
-    sign = "-" if val < 0 else ""
-    abs_val = abs(val)
+    quant = Decimal("1") if decimals == 0 else Decimal(f"0.{'0' * decimals}")
+    dec_val = _dec(amount).quantize(quant, rounding=ROUND_HALF_UP)
+    if dec_val == 0:
+        dec_val = Decimal("0").quantize(quant)
+    sign = "-" if dec_val < 0 else ""
+    abs_val = abs(dec_val)
 
     formatted = f"{abs_val:.{decimals}f}"
     if "." in formatted:
@@ -160,6 +231,116 @@ def validate_invoice_no(invoice_no: str) -> str:
             "Invoice number may only contain letters, digits, '-' and '/' (max 16 characters)."
         )
     return cleaned
+
+
+def validate_gstin(gstin: str) -> tuple[bool, str, str]:
+    """Validate 15-char Indian GSTIN + checksum. Returns (is_valid, state_name, message)."""
+    code = (gstin or "").strip().upper()
+    if not code:
+        return (True, "", "")
+    state_name = INDIAN_STATE_CODES.get(code[:2], "")
+    if not _GSTIN_RE.match(code):
+        return (False, state_name, "GSTIN must be 15 alphanumeric characters (e.g. 27ABCDE1234F1Z5).")
+
+    # Official GSTIN weighted Mod-36 checksum on first 14 chars
+    total = 0
+    for idx, ch in enumerate(code[:14]):
+        val = _GSTIN_CHARS.index(ch)
+        factor = 2 if (idx % 2) else 1
+        prod = val * factor
+        q, r = divmod(prod, 36)
+        total += q + r
+    check_val = (36 - (total % 36)) % 36
+    expected_char = _GSTIN_CHARS[check_val]
+    if code[14] != expected_char:
+        return (False, state_name, f"GSTIN checksum digit mismatch (expected '{expected_char}').")
+    if not state_name:
+        return (False, "", f"Unknown GST state code '{code[:2]}'.")
+    return (True, state_name, "")
+
+
+def validate_contact_and_email(contact: str, email: str) -> list[str]:
+    """Return non-blocking validation warnings for phone/email format."""
+    warnings: list[str] = []
+    c = (contact or "").strip()
+    if c:
+        digits = re.sub(r"\D", "", c)
+        if not _PHONE_RE.match(c) or len(digits) < 7 or len(digits) > 15:
+            warnings.append("Contact number looks unusual (expected 7-15 digits).")
+    em = (email or "").strip()
+    if em and not _EMAIL_RE.match(em):
+        warnings.append("Email address format looks invalid.")
+    return warnings
+
+
+def lookup_gst_slab_rate(nightly_rate: float, slabs: Iterable[Mapping[str, Any]]) -> tuple[float, float] | None:
+    """Return (cgst_rate, sgst_rate) for a nightly tariff from configured slabs, or None."""
+    r = float(nightly_rate)
+    for slab in slabs:
+        lo = float(slab.get("min_rate", 0.0))
+        hi = float(slab.get("max_rate", 0.0))
+        if lo <= r <= hi:
+            total_gst = max(0.0, float(slab.get("gst_rate", 0.0)))
+            half = round_money(total_gst / 2.0)
+            return (half, half)
+    return None
+
+
+def calculate_cancellation_charge(
+    base_amount: float,
+    arrival_date_iso: str,
+    cancel_date_iso: str,
+    tiers: Iterable[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compute cancellation fee from days prior to arrival and configurable tiers."""
+    try:
+        arr = parse_iso_date(arrival_date_iso)
+        can = parse_iso_date(cancel_date_iso)
+        days_before = max(0, (arr - can).days)
+    except ValueError:
+        days_before = 0
+
+    matched_pct = 0.0
+    matched_label = "Default (0%)"
+    for tier in tiers:
+        lo = int(tier.get("min_days", 0))
+        hi = int(tier.get("max_days", 9999))
+        if lo <= days_before <= hi:
+            matched_pct = max(0.0, float(tier.get("charge_percent", 0.0)))
+            matched_label = str(tier.get("label", f"{matched_pct:g}%"))
+            break
+
+    charge = round_money(_dec(base_amount) * _dec(matched_pct) / Decimal("100"))
+    return {
+        "days_before": days_before,
+        "charge_percent": matched_pct,
+        "tier_label": matched_label,
+        "charge_amount": charge,
+    }
+
+
+def build_whatsapp_url(phone: str, message: str) -> str:
+    """Build a https://wa.me/<digits>?text=... deep link."""
+    digits = re.sub(r"\D", "", phone or "")
+    if len(digits) == 10:
+        digits = "91" + digits  # Default Indian country code for 10-digit mobile numbers
+    query = urlencode({"text": message})
+    if digits:
+        return f"https://wa.me/{digits}?{query}"
+    return f"https://wa.me/?{query}"
+
+
+def get_financial_year_label(target_date: date | None = None) -> str:
+    """Return Indian Financial Year prefix label like '2026-27/' (resets 1 April)."""
+    d = target_date or date.today()
+    start_year = d.year if d.month >= 4 else d.year - 1
+    end_short = str((start_year + 1) % 100).zfill(2)
+    return f"{start_year}-{end_short}/"
+
+
+def get_financial_year_range(start_year: int) -> tuple[str, str]:
+    """Return (YYYY-04-01, YYYY+1-03-31) ISO bounds for an Indian Financial Year."""
+    return (f"{start_year}-04-01", f"{start_year + 1}-03-31")
 
 
 def parse_iso_date(value: str) -> date:
@@ -230,50 +411,125 @@ def calculate_room_line(
     cgst_rate: float,
     sgst_rate: float,
 ) -> dict[str, float]:
-    """Compute all derived financial fields for a single room line."""
-    clean_days = max(0.0, float(days))
-    clean_rate = max(0.0, float(rate))
-    clean_bed_amt = max(0.0, float(extra_bed_amount))
+    """Compute all derived financial fields for a single room line using Decimal ROUND_HALF_UP."""
+    clean_days = max(Decimal("0"), _dec(days))
+    clean_rate = max(Decimal("0"), _dec(rate))
+    clean_bed_amt = max(Decimal("0"), _dec(extra_bed_amount))
 
-    amount = round(clean_days * clean_rate, 2)
-    taxable_amount = round(amount + clean_bed_amt, 2)
+    amount = _round_dec(clean_days * clean_rate)
+    taxable_amount = _round_dec(amount + clean_bed_amt)
 
     if gst_enabled:
-        cgst_amount = round(taxable_amount * (max(0.0, float(cgst_rate)) / 100.0), 2)
-        sgst_amount = round(taxable_amount * (max(0.0, float(sgst_rate)) / 100.0), 2)
+        cgst_r = max(Decimal("0"), _dec(cgst_rate)) / Decimal("100")
+        sgst_r = max(Decimal("0"), _dec(sgst_rate)) / Decimal("100")
+        cgst_amount = _round_dec(taxable_amount * cgst_r)
+        sgst_amount = _round_dec(taxable_amount * sgst_r)
     else:
-        cgst_amount = 0.0
-        sgst_amount = 0.0
+        cgst_amount = Decimal("0.00")
+        sgst_amount = Decimal("0.00")
 
-    line_total = round(taxable_amount + cgst_amount + sgst_amount, 2)
+    line_total = _round_dec(taxable_amount + cgst_amount + sgst_amount)
     return {
-        "amount": amount,
-        "taxable_amount": taxable_amount,
-        "cgst_amount": cgst_amount,
-        "sgst_amount": sgst_amount,
-        "line_total": line_total,
+        "amount": float(amount),
+        "taxable_amount": float(taxable_amount),
+        "cgst_amount": float(cgst_amount),
+        "sgst_amount": float(sgst_amount),
+        "line_total": float(line_total),
+    }
+
+
+def calculate_service_line(
+    *,
+    qty: float,
+    rate: float,
+    gst_enabled: bool,
+    gst_rate: float,
+) -> dict[str, float]:
+    """Compute derived financial fields for an additional service line."""
+    clean_qty = max(Decimal("0"), _dec(qty))
+    clean_rate = max(Decimal("0"), _dec(rate))
+    amount = _round_dec(clean_qty * clean_rate)
+    if gst_enabled:
+        half_pct = max(Decimal("0"), _dec(gst_rate)) / Decimal("200")
+        cgst_amount = _round_dec(amount * half_pct)
+        sgst_amount = _round_dec(amount * half_pct)
+    else:
+        cgst_amount = Decimal("0.00")
+        sgst_amount = Decimal("0.00")
+    line_total = _round_dec(amount + cgst_amount + sgst_amount)
+    return {
+        "amount": float(amount),
+        "cgst_amount": float(cgst_amount),
+        "sgst_amount": float(sgst_amount),
+        "line_total": float(line_total),
     }
 
 
 def calculate_bill_totals(
     lines: Iterable[Mapping[str, Any]],
     payments: Iterable[Mapping[str, Any]],
+    *,
+    service_lines: Iterable[Mapping[str, Any]] = (),
+    discount_type: str = "none",
+    discount_value: float = 0.0,
+    round_off_enabled: bool = False,
 ) -> dict[str, float]:
-    """Compute bill-level totals and balance due from room lines and payments."""
-    total_before_tax = round(sum(float(line.get("taxable_amount", 0.0)) for line in lines), 2)
-    total_cgst = round(sum(float(line.get("cgst_amount", 0.0)) for line in lines), 2)
-    total_sgst = round(sum(float(line.get("sgst_amount", 0.0)) for line in lines), 2)
-    gst_amount = round(total_cgst + total_sgst, 2)
-    grand_total = round(total_before_tax + gst_amount, 2)
-    total_paid = round(sum(float(p.get("amount", 0.0)) for p in payments), 2)
-    balance_due = round(grand_total - total_paid, 2)
+    """Compute bill-level totals, discount, round-off, and balance due with Decimal precision."""
+    room_list = list(lines)
+    svc_list = list(service_lines)
+
+    sub_taxable = sum((_dec(l.get("taxable_amount", 0.0)) for l in room_list), Decimal("0.00"))
+    sub_taxable += sum((_dec(s.get("amount", 0.0)) for s in svc_list), Decimal("0.00"))
+    sub_taxable = _round_dec(sub_taxable)
+
+    raw_cgst = sum((_dec(l.get("cgst_amount", 0.0)) for l in room_list), Decimal("0.00"))
+    raw_cgst += sum((_dec(s.get("cgst_amount", 0.0)) for s in svc_list), Decimal("0.00"))
+    raw_sgst = sum((_dec(l.get("sgst_amount", 0.0)) for l in room_list), Decimal("0.00"))
+    raw_sgst += sum((_dec(s.get("sgst_amount", 0.0)) for s in svc_list), Decimal("0.00"))
+
+    d_type = (discount_type or "none").strip().lower()
+    d_val = max(Decimal("0"), _dec(discount_value))
+    if d_type == "percent" and sub_taxable > 0:
+        d_pct = min(Decimal("100"), d_val)
+        discount_amount = _round_dec(sub_taxable * d_pct / Decimal("100"))
+    elif d_type == "fixed" and sub_taxable > 0:
+        discount_amount = min(sub_taxable, _round_dec(d_val))
+    else:
+        discount_amount = Decimal("0.00")
+
+    total_before_tax = _round_dec(sub_taxable - discount_amount)
+
+    if sub_taxable > 0 and discount_amount > 0:
+        ratio = total_before_tax / sub_taxable
+        total_cgst = _round_dec(raw_cgst * ratio)
+        total_sgst = _round_dec(raw_sgst * ratio)
+    else:
+        total_cgst = _round_dec(raw_cgst)
+        total_sgst = _round_dec(raw_sgst)
+
+    gst_amount = _round_dec(total_cgst + total_sgst)
+    unrounded_grand = _round_dec(total_before_tax + gst_amount)
+
+    if round_off_enabled:
+        rounded_grand = unrounded_grand.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        round_off = _round_dec(rounded_grand - unrounded_grand)
+        grand_total = _round_dec(rounded_grand)
+    else:
+        round_off = Decimal("0.00")
+        grand_total = unrounded_grand
+
+    total_paid = _round_dec(sum((_dec(p.get("amount", 0.0)) for p in payments), Decimal("0.00")))
+    balance_due = _round_dec(grand_total - total_paid)
 
     return {
-        "total_before_tax": total_before_tax,
-        "total_cgst": total_cgst,
-        "total_sgst": total_sgst,
-        "gst_amount": gst_amount,
-        "grand_total": grand_total,
-        "total_paid": total_paid,
-        "balance_due": balance_due,
+        "subtotal_before_discount": float(sub_taxable),
+        "discount_amount": float(discount_amount),
+        "total_before_tax": float(total_before_tax),
+        "total_cgst": float(total_cgst),
+        "total_sgst": float(total_sgst),
+        "gst_amount": float(gst_amount),
+        "round_off": float(round_off),
+        "grand_total": float(grand_total),
+        "total_paid": float(total_paid),
+        "balance_due": float(balance_due),
     }

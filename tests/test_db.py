@@ -28,6 +28,8 @@ def test_platform_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
 def test_db_initialization_and_defaults(tmp_path: Path) -> None:
     db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
     settings = db.get_settings()
+    assert settings["hotel_name"] == ""
+    assert settings["setup_completed"] == 0
     assert settings["hsn_code"] == "9963"
     assert settings["cgst_rate"] == 2.5
     assert settings["sgst_rate"] == 2.5
@@ -35,6 +37,25 @@ def test_db_initialization_and_defaults(tmp_path: Path) -> None:
     assert settings["default_checkin_time"] == "12:00 PM"
     assert settings["default_checkout_time"] == "10:00 AM"
     assert db.get_next_invoice_no() == "037-00001"
+    assert db.list_room_types() == []
+    assert db.list_meal_plans() == []
+
+    # Empty-but-valid state allows saving bills directly
+    empty_bill_id = db.save_bill(
+        {
+            "invoice_no": db.get_next_invoice_no(),
+            "guest_name": "Walk-in Guest",
+            "arrival_date": "2026-12-09",
+            "departure_date": "2026-12-10",
+            "room_lines": [],
+            "payments": [],
+        }
+    )
+    assert db.get_bill(empty_bill_id) is not None
+
+    # Optional Load Sample Data populates hotel profile & masters
+    db.load_sample_data(include_sample_bills=False)
+    assert db.get_settings()["hotel_name"] == "Grand Heritage Hotel"
     assert len(db.list_room_types()) >= 4
     assert len(db.list_meal_plans()) >= 4
 
@@ -344,3 +365,62 @@ def test_startup_missing_db_restore_and_logging(monkeypatch: pytest.MonkeyPatch,
     assert restored is True
     db2 = Database(db_path=db_path, backups_dir=backups_dir)
     assert db2.get_settings()["hotel_name"] == "Backup Restored Hotel"
+
+
+def test_customer_gstin_search_merge_duplicates_and_services_discount(tmp_path: Path) -> None:
+    db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+    c1 = db.save_customer({"name": "Ramesh Shah", "contact": "9825011111", "gstin": "24AAPFU0939F1Z8"})
+    c2 = db.save_customer({"name": "Ramesh B Shah", "contact": "9825011111", "company": "Shah Co", "email": "r@shah.in"})
+
+    assert len(db.search_customers("24AAPFU0939F1Z8")) == 1
+
+    bid = db.save_bill(
+        {
+            "invoice_no": "037-00010",
+            "customer_id": c2,
+            "guest_name": "Ramesh B Shah",
+            "guest_contact": "9825011111",
+            "guest_address": "MG Road",
+            "guest_state": "Gujarat",
+            "booking_source": "Direct",
+            "advance_note": "Confirmed on call",
+            "arrival_date": "2026-12-09",
+            "departure_date": "2026-12-10",
+            "discount_type": "fixed",
+            "discount_value": 100.0,
+            "round_off_enabled": True,
+            "room_lines": [
+                {
+                    "room_type": "Deluxe",
+                    "hsn_code": "9963",
+                    "checkin_datetime": "2026-12-09 12:00",
+                    "checkout_datetime": "2026-12-10 10:00",
+                    "days": 1,
+                    "rate": 2000.0,
+                    "extra_bed_qty": 1,
+                    "extra_bed_rate": 500.0,
+                    "extra_bed_amount": 500.0,
+                    "cgst_rate": 6.0,
+                    "sgst_rate": 6.0,
+                }
+            ],
+            "service_lines": [
+                {"description": "Airport Pickup", "hsn_code": "9964", "qty": 1, "rate": 600.0, "gst_rate": 5.0}
+            ],
+            "payments": [],
+        }
+    )
+
+    loaded = db.get_bill(bid)
+    assert loaded is not None
+    assert len(loaded["service_lines"]) == 1
+    assert loaded["discount_amount"] == 100.0
+    assert loaded["room_lines"][0]["cgst_rate"] == 6.0
+
+    dups = db.find_duplicate_customers()
+    assert len(dups) == 1
+    db.merge_customers(c1, [c2])
+    assert db.get_customer(c2) is None
+    kept = db.get_customer(c1)
+    assert kept is not None and kept["company"] == "Shah Co"
+    assert db.get_bill(bid)["customer_id"] == c1

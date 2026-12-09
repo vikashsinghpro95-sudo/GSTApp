@@ -6,7 +6,7 @@ import csv
 from pathlib import Path
 from typing import Any
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
 from app.utils import format_display_date
@@ -134,3 +134,122 @@ def export_bills_to_excel(bills: list[dict[str, Any]], dest_path: Path | str) ->
 
     wb.save(str(dest))
     return dest
+
+
+CUSTOMER_HEADERS = ["Name", "Company", "GSTIN", "Contact", "Email", "Address", "State"]
+
+
+def export_customers_to_csv(customers: list[dict[str, Any]], dest_path: Path | str) -> Path:
+    dest = Path(dest_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with dest.open("w", newline="", encoding="utf-8-sig") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(CUSTOMER_HEADERS)
+        for c in customers:
+            writer.writerow(
+                [
+                    c.get("name", ""),
+                    c.get("company", ""),
+                    c.get("gstin", ""),
+                    c.get("contact", ""),
+                    c.get("email", ""),
+                    c.get("address", ""),
+                    c.get("state", ""),
+                ]
+            )
+    return dest
+
+
+def export_customers_to_excel(customers: list[dict[str, Any]], dest_path: Path | str) -> Path:
+    dest = Path(dest_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Customers"
+    ws.append(CUSTOMER_HEADERS)
+    for col_idx in range(1, len(CUSTOMER_HEADERS) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = PatternFill(start_color="1E3A5F", end_color="1E3A5F", fill_type="solid")
+        cell.font = Font(color="FFFFFF", bold=True, size=10)
+    for c in customers:
+        ws.append(
+            [
+                c.get("name", ""),
+                c.get("company", ""),
+                c.get("gstin", ""),
+                c.get("contact", ""),
+                c.get("email", ""),
+                c.get("address", ""),
+                c.get("state", ""),
+            ]
+        )
+    for col in ws.columns:
+        col_letter = col[0].column_letter
+        max_len = max((len(str(c.value or "")) for c in col), default=10)
+        ws.column_dimensions[col_letter].width = min(max(max_len + 4, 12), 40)
+    wb.save(str(dest))
+    return dest
+
+
+def parse_customers_import_file(source_path: Path | str) -> list[dict[str, str]]:
+    """Parse CSV or Excel (.xlsx) file into normalized customer dicts."""
+    src = Path(source_path)
+    rows: list[list[str]] = []
+    if src.suffix.lower() in (".xlsx", ".xlsm"):
+        wb = load_workbook(str(src), read_only=True, data_only=True)
+        try:
+            ws = wb.active
+            for r in ws.iter_rows(values_only=True):
+                rows.append([str(v or "").strip() for v in r])
+        finally:
+            wb.close()
+    else:
+        with src.open("r", encoding="utf-8-sig", newline="") as fh:
+            for r in csv.reader(fh):
+                rows.append([str(v or "").strip() for v in r])
+
+    if not rows:
+        return []
+    header = [h.lower().strip() for h in rows[0]]
+    col_map: dict[str, int] = {}
+    aliases = {
+        "name": ("name", "guest name", "customer name"),
+        "company": ("company", "organization"),
+        "gstin": ("gstin", "guest gstin", "gst"),
+        "contact": ("contact", "phone", "mobile"),
+        "email": ("email", "e-mail"),
+        "address": ("address",),
+        "state": ("state",),
+    }
+    for key, names in aliases.items():
+        for idx, h in enumerate(header):
+            if h in names:
+                col_map[key] = idx
+                break
+
+    if "name" not in col_map:
+        col_map["name"] = 0
+
+    results: list[dict[str, str]] = []
+    for row in rows[1:]:
+        def _val(k: str) -> str:
+            idx = col_map.get(k)
+            if idx is None or idx >= len(row):
+                return ""
+            return row[idx].strip()
+
+        name = _val("name")
+        if not name:
+            continue
+        results.append(
+            {
+                "name": name,
+                "company": _val("company"),
+                "gstin": _val("gstin").upper(),
+                "contact": _val("contact"),
+                "email": _val("email"),
+                "address": _val("address"),
+                "state": _val("state"),
+            }
+        )
+    return results

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -12,9 +13,13 @@ from typing import Any, Iterator
 from app.paths import get_backups_dir, get_db_path
 from app.utils import (
     BILL_STATUSES,
+    DEFAULT_CANCELLATION_TIERS,
+    DEFAULT_GST_SLABS,
     calculate_bill_totals,
     calculate_room_line,
+    calculate_service_line,
     format_invoice_number,
+    round_money,
     validate_invoice_no,
 )
 
@@ -115,6 +120,7 @@ class Database:
                 (1, self._migrate_v1),
                 (2, self._migrate_v2),
                 (3, self._migrate_v3),
+                (4, self._migrate_v4),
             ]
             for version, fn in migrations:
                 if version > current:
@@ -251,31 +257,14 @@ class Database:
                 invoice_prefix, next_invoice_number, invoice_padding,
                 default_checkin_time, default_checkout_time, terms_policy, updated_at
             ) VALUES (
-                1, 'Grand Heritage Hotel', 'Station Road, City Center',
-                '+91 98765 43210', 'reservations@grandheritage.example', '',
-                '', '9963', 1, 2.5, 2.5,
+                1, '', '', '', '', '', '',
+                '9963', 1, 2.5, 2.5,
                 '037-', 1, 5,
-                '12:00 PM', '10:00 AM', ?, ?
+                '12:00 PM', '10:00 AM', '', ?
             )
             """,
-            (DEFAULT_TERMS_POLICY, now),
+            (now,),
         )
-
-        existing_rooms = conn.execute("SELECT COUNT(*) FROM room_types").fetchone()[0]
-        if existing_rooms == 0:
-            for idx, (name, rate, hsn) in enumerate(DEFAULT_ROOM_TYPES):
-                conn.execute(
-                    "INSERT INTO room_types (name, default_rate, hsn_code, sort_order) VALUES (?, ?, ?, ?)",
-                    (name, rate, hsn, idx),
-                )
-
-        existing_meals = conn.execute("SELECT COUNT(*) FROM meal_plans").fetchone()[0]
-        if existing_meals == 0:
-            for idx, name in enumerate(DEFAULT_MEAL_PLANS):
-                conn.execute(
-                    "INSERT INTO meal_plans (name, sort_order) VALUES (?, ?)",
-                    (name, idx),
-                )
 
     def _migrate_v2(self, conn: sqlite3.Connection) -> None:
         """Add bill status and soft-delete (Recycle Bin) support."""
@@ -301,6 +290,89 @@ class Database:
         for col_name, col_def in additions:
             if col_name not in cols:
                 conn.execute(f"ALTER TABLE settings ADD COLUMN {col_name} {col_def}")
+
+    def _migrate_v4(self, conn: sqlite3.Connection) -> None:
+        """Add setup wizard flag, slabs, extra bed rate, discount, round-off, service lines, and extended guest fields."""
+        s_cols = {row["name"] for row in conn.execute("PRAGMA table_info(settings)").fetchall()}
+        s_adds = [
+            ("setup_completed", "INTEGER NOT NULL DEFAULT 0"),
+            ("extra_bed_rate", "REAL NOT NULL DEFAULT 0.0"),
+            ("use_tariff_slabs", "INTEGER NOT NULL DEFAULT 0"),
+            ("round_off_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("gst_slabs_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("cancellation_tiers_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ]
+        for col_name, col_def in s_adds:
+            if col_name not in s_cols:
+                conn.execute(f"ALTER TABLE settings ADD COLUMN {col_name} {col_def}")
+
+        # Seed default editable slabs/tiers if empty; mark setup_completed=1 for upgraded non-empty hotels
+        row = conn.execute("SELECT hotel_name, gst_slabs_json, cancellation_tiers_json FROM settings WHERE id = 1").fetchone()
+        if row:
+            slabs_json = row["gst_slabs_json"] if row["gst_slabs_json"] and row["gst_slabs_json"] != "[]" else json.dumps(DEFAULT_GST_SLABS)
+            tiers_json = row["cancellation_tiers_json"] if row["cancellation_tiers_json"] and row["cancellation_tiers_json"] != "[]" else json.dumps(DEFAULT_CANCELLATION_TIERS)
+            setup_done = 1 if (row["hotel_name"] or "").strip() else 0
+            conn.execute(
+                """
+                UPDATE settings SET
+                    gst_slabs_json = ?,
+                    cancellation_tiers_json = ?,
+                    setup_completed = CASE WHEN setup_completed = 1 THEN 1 ELSE ? END
+                WHERE id = 1
+                """,
+                (slabs_json, tiers_json, setup_done),
+            )
+
+        c_cols = {row["name"] for row in conn.execute("PRAGMA table_info(customers)").fetchall()}
+        for col_name, col_def in [("address", "TEXT NOT NULL DEFAULT ''"), ("state", "TEXT NOT NULL DEFAULT ''")]:
+            if col_name not in c_cols:
+                conn.execute(f"ALTER TABLE customers ADD COLUMN {col_name} {col_def}")
+
+        b_cols = {row["name"] for row in conn.execute("PRAGMA table_info(bills)").fetchall()}
+        b_adds = [
+            ("guest_address", "TEXT NOT NULL DEFAULT ''"),
+            ("guest_state", "TEXT NOT NULL DEFAULT ''"),
+            ("booking_source", "TEXT NOT NULL DEFAULT ''"),
+            ("advance_note", "TEXT NOT NULL DEFAULT ''"),
+            ("discount_type", "TEXT NOT NULL DEFAULT 'none'"),
+            ("discount_value", "REAL NOT NULL DEFAULT 0.0"),
+            ("discount_amount", "REAL NOT NULL DEFAULT 0.0"),
+            ("round_off", "REAL NOT NULL DEFAULT 0.0"),
+            ("cancellation_charge", "REAL NOT NULL DEFAULT 0.0"),
+            ("cancellation_note", "TEXT NOT NULL DEFAULT ''"),
+        ]
+        for col_name, col_def in b_adds:
+            if col_name not in b_cols:
+                conn.execute(f"ALTER TABLE bills ADD COLUMN {col_name} {col_def}")
+
+        rl_cols = {row["name"] for row in conn.execute("PRAGMA table_info(bill_room_lines)").fetchall()}
+        rl_adds = [
+            ("cgst_rate", "REAL NOT NULL DEFAULT 2.5"),
+            ("sgst_rate", "REAL NOT NULL DEFAULT 2.5"),
+            ("extra_bed_rate", "REAL NOT NULL DEFAULT 0.0"),
+        ]
+        for col_name, col_def in rl_adds:
+            if col_name not in rl_cols:
+                conn.execute(f"ALTER TABLE bill_room_lines ADD COLUMN {col_name} {col_def}")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bill_service_lines (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bill_id INTEGER NOT NULL REFERENCES bills(id) ON DELETE CASCADE,
+                line_order INTEGER NOT NULL DEFAULT 0,
+                description TEXT NOT NULL DEFAULT '',
+                hsn_code TEXT NOT NULL DEFAULT '9963',
+                qty REAL NOT NULL DEFAULT 1.0,
+                rate REAL NOT NULL DEFAULT 0.0,
+                amount REAL NOT NULL DEFAULT 0.0,
+                gst_rate REAL NOT NULL DEFAULT 5.0,
+                cgst_amount REAL NOT NULL DEFAULT 0.0,
+                sgst_amount REAL NOT NULL DEFAULT 0.0,
+                line_total REAL NOT NULL DEFAULT 0.0
+            )
+            """
+        )
 
     # ------------------------------------------------------------------
     # Backups (Daily Auto-backup + Export / Import)
@@ -400,18 +472,41 @@ class Database:
         self.initialize()
 
     # ------------------------------------------------------------------
-    # Settings, Room Types, Meal Plans
+    # Settings, Room Types, Meal Plans, Sample Data
     # ------------------------------------------------------------------
     def get_settings(self) -> dict[str, Any]:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM settings WHERE id = 1").fetchone()
-            return dict(row) if row else {}
+            if not row:
+                return {}
+            data = dict(row)
+            try:
+                data["gst_slabs"] = json.loads(data.get("gst_slabs_json") or "[]") or list(DEFAULT_GST_SLABS)
+            except Exception:
+                data["gst_slabs"] = list(DEFAULT_GST_SLABS)
+            try:
+                data["cancellation_tiers"] = json.loads(data.get("cancellation_tiers_json") or "[]") or list(DEFAULT_CANCELLATION_TIERS)
+            except Exception:
+                data["cancellation_tiers"] = list(DEFAULT_CANCELLATION_TIERS)
+            return data
 
     def save_settings(self, data: dict[str, Any]) -> None:
         now = _now_iso()
         pdf_layout = str(data.get("pdf_layout", "classic")).strip().lower()
         if pdf_layout not in ("classic", "modern"):
             pdf_layout = "classic"
+        gst_slabs_val = data.get("gst_slabs")
+        if isinstance(gst_slabs_val, list):
+            gst_slabs_json = json.dumps(gst_slabs_val)
+        else:
+            gst_slabs_json = str(data.get("gst_slabs_json") or json.dumps(DEFAULT_GST_SLABS))
+
+        tiers_val = data.get("cancellation_tiers")
+        if isinstance(tiers_val, list):
+            tiers_json = json.dumps(tiers_val)
+        else:
+            tiers_json = str(data.get("cancellation_tiers_json") or json.dumps(DEFAULT_CANCELLATION_TIERS))
+
         with self.connect() as conn:
             conn.execute(
                 """
@@ -440,6 +535,12 @@ class Database:
                     signature_filename = ?,
                     upi_id = ?,
                     upi_payee_name = ?,
+                    setup_completed = ?,
+                    extra_bed_rate = ?,
+                    use_tariff_slabs = ?,
+                    round_off_enabled = ?,
+                    gst_slabs_json = ?,
+                    cancellation_tiers_json = ?,
                     updated_at = ?
                 WHERE id = 1
                 """,
@@ -468,10 +569,74 @@ class Database:
                     str(data.get("signature_filename", "")).strip(),
                     str(data.get("upi_id", "")).strip(),
                     str(data.get("upi_payee_name", "")).strip(),
+                    1 if data.get("setup_completed", 1) else 0,
+                    max(0.0, float(data.get("extra_bed_rate", 0.0))),
+                    1 if data.get("use_tariff_slabs", 0) else 0,
+                    1 if data.get("round_off_enabled", 0) else 0,
+                    gst_slabs_json,
+                    tiers_json,
                     now,
                 ),
             )
-            conn.commit()
+
+    def load_sample_data(self, include_sample_bills: bool = True) -> None:
+        """Populate optional sample hotel profile, room types, meal plans, terms, and sample bill."""
+        s = self.get_settings()
+        if not (s.get("hotel_name") or "").strip():
+            s["hotel_name"] = "Grand Heritage Hotel"
+            s["address"] = "Station Road, City Center"
+            s["phones"] = "+91 98765 43210"
+            s["email"] = "reservations@grandheritage.example"
+        if not (s.get("terms_policy") or "").strip():
+            s["terms_policy"] = DEFAULT_TERMS_POLICY
+        s["extra_bed_rate"] = float(s.get("extra_bed_rate") or 500.0)
+        s["setup_completed"] = 1
+        self.save_settings(s)
+
+        if not self.list_room_types():
+            self.replace_room_types(
+                [
+                    {"name": name, "default_rate": rate, "hsn_code": hsn}
+                    for name, rate, hsn in DEFAULT_ROOM_TYPES
+                ]
+            )
+        if not self.list_meal_plans():
+            self.replace_meal_plans(list(DEFAULT_MEAL_PLANS))
+
+        if include_sample_bills and not self.list_bills():
+            today = date.today().strftime("%Y-%m-%d")
+            tomorrow = date.fromordinal(date.today().toordinal() + 1).strftime("%Y-%m-%d")
+            self.save_bill(
+                {
+                    "invoice_no": self.get_next_invoice_no(),
+                    "register_no": "REG-001",
+                    "bill_date": today,
+                    "guest_name": "Sample Guest",
+                    "guest_contact": "9876543210",
+                    "guest_company": "Sample Travels",
+                    "arrival_date": today,
+                    "departure_date": tomorrow,
+                    "total_persons": 2,
+                    "meal_plan": DEFAULT_MEAL_PLANS[1],
+                    "notes": "Sample booking voucher",
+                    "room_lines": [
+                        {
+                            "room_type": "Deluxe Room",
+                            "hsn_code": "9963",
+                            "checkin_datetime": f"{today} 12:00",
+                            "checkout_datetime": f"{tomorrow} 10:00",
+                            "days": 1,
+                            "rate": 3500.0,
+                            "extra_bed_qty": 0,
+                            "extra_bed_rate": 500.0,
+                            "extra_bed_amount": 0.0,
+                            "cgst_rate": 2.5,
+                            "sgst_rate": 2.5,
+                        }
+                    ],
+                    "payments": [],
+                }
+            )
 
     def get_next_invoice_no(self) -> str:
         with self.connect() as conn:
@@ -580,10 +745,11 @@ class Database:
                 WHERE LOWER(name) LIKE ?
                    OR LOWER(contact) LIKE ?
                    OR LOWER(company) LIKE ?
+                   OR LOWER(gstin) LIKE ?
                 ORDER BY updated_at DESC, LOWER(name) ASC
                 LIMIT ?
                 """,
-                (q, q, q, limit),
+                (q, q, q, q, limit),
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -601,34 +767,89 @@ class Database:
         company = str(data.get("company", "")).strip()
         contact = str(data.get("contact", "")).strip()
         email = str(data.get("email", "")).strip()
+        address = str(data.get("address", "")).strip()
+        state = str(data.get("state", "")).strip()
 
         with self.connect() as conn:
             if customer_id is not None:
                 conn.execute(
                     """
                     UPDATE customers SET
-                        name = ?, gstin = ?, company = ?, contact = ?, email = ?, updated_at = ?
+                        name = ?, gstin = ?, company = ?, contact = ?, email = ?,
+                        address = ?, state = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (name, gstin, company, contact, email, now, customer_id),
+                    (name, gstin, company, contact, email, address, state, now, customer_id),
                 )
-                conn.commit()
                 return customer_id
 
             cur = conn.execute(
                 """
-                INSERT INTO customers (name, gstin, company, contact, email, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO customers (name, gstin, company, contact, email, address, state, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (name, gstin, company, contact, email, now, now),
+                (name, gstin, company, contact, email, address, state, now, now),
             )
-            conn.commit()
             return int(cur.lastrowid)
 
     def delete_customer(self, customer_id: int) -> None:
         with self.connect() as conn:
             conn.execute("DELETE FROM customers WHERE id = ?", (customer_id,))
-            conn.commit()
+
+    def find_duplicate_customers(self) -> list[list[dict[str, Any]]]:
+        """Group potential duplicate customers by normalized contact or normalized name."""
+        customers = self.list_customers()
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for c in customers:
+            contact_digits = "".join(ch for ch in (c.get("contact") or "") if ch.isdigit())
+            if len(contact_digits) >= 7:
+                key = f"phone:{contact_digits[-10:]}"
+            else:
+                name_key = " ".join((c.get("name") or "").lower().split())
+                if not name_key:
+                    continue
+                key = f"name:{name_key}"
+            groups.setdefault(key, []).append(c)
+        return [grp for grp in groups.values() if len(grp) > 1]
+
+    def merge_customers(self, keep_id: int, merge_ids: list[int]) -> None:
+        """Merge duplicate customers into keep_id, repointing all bills cleanly."""
+        others = [int(mid) for mid in merge_ids if int(mid) != int(keep_id)]
+        if not others:
+            return
+        now = _now_iso()
+        with self.connect() as conn:
+            master = conn.execute("SELECT * FROM customers WHERE id = ?", (keep_id,)).fetchone()
+            if not master:
+                raise ValueError("Target master customer does not exist.")
+            merged = dict(master)
+            for mid in others:
+                row = conn.execute("SELECT * FROM customers WHERE id = ?", (mid,)).fetchone()
+                if not row:
+                    continue
+                for field in ("gstin", "company", "contact", "email", "address", "state"):
+                    if not (merged.get(field) or "").strip() and (row[field] or "").strip():
+                        merged[field] = row[field]
+                conn.execute("UPDATE bills SET customer_id = ? WHERE customer_id = ?", (keep_id, mid))
+                conn.execute("DELETE FROM customers WHERE id = ?", (mid,))
+
+            conn.execute(
+                """
+                UPDATE customers SET
+                    gstin = ?, company = ?, contact = ?, email = ?, address = ?, state = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    merged.get("gstin", ""),
+                    merged.get("company", ""),
+                    merged.get("contact", ""),
+                    merged.get("email", ""),
+                    merged.get("address", ""),
+                    merged.get("state", ""),
+                    now,
+                    keep_id,
+                ),
+            )
 
     def _upsert_customer_for_bill(
         self,
@@ -639,6 +860,8 @@ class Database:
         guest_company: str,
         guest_contact: str,
         guest_email: str,
+        guest_address: str,
+        guest_state: str,
         now: str,
     ) -> int | None:
         name = guest_name.strip()
@@ -649,6 +872,8 @@ class Database:
         company = guest_company.strip()
         gstin = guest_gstin.strip().upper()
         email = guest_email.strip()
+        address = guest_address.strip()
+        state = guest_state.strip()
 
         if customer_id is not None:
             existing = conn.execute(
@@ -662,14 +887,15 @@ class Database:
                         company = COALESCE(NULLIF(?, ''), company),
                         contact = COALESCE(NULLIF(?, ''), contact),
                         email = COALESCE(NULLIF(?, ''), email),
+                        address = COALESCE(NULLIF(?, ''), address),
+                        state = COALESCE(NULLIF(?, ''), state),
                         updated_at = ?
                     WHERE id = ?
                     """,
-                    (gstin, company, contact, email, now, customer_id),
+                    (gstin, company, contact, email, address, state, now, customer_id),
                 )
                 return customer_id
 
-        # Check for an existing matching customer so repeat guests aren't duplicated
         if contact:
             match = conn.execute(
                 "SELECT * FROM customers WHERE LOWER(name) = LOWER(?) AND contact = ? LIMIT 1",
@@ -690,19 +916,21 @@ class Database:
                     company = COALESCE(NULLIF(?, ''), company),
                     contact = COALESCE(NULLIF(?, ''), contact),
                     email = COALESCE(NULLIF(?, ''), email),
+                    address = COALESCE(NULLIF(?, ''), address),
+                    state = COALESCE(NULLIF(?, ''), state),
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (gstin, company, contact, email, now, cid),
+                (gstin, company, contact, email, address, state, now, cid),
             )
             return cid
 
         cur = conn.execute(
             """
-            INSERT INTO customers (name, gstin, company, contact, email, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO customers (name, gstin, company, contact, email, address, state, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (name, gstin, company, contact, email, now, now),
+            (name, gstin, company, contact, email, address, state, now, now),
         )
         return int(cur.lastrowid)
 
@@ -729,13 +957,15 @@ class Database:
         raw_lines = bill_data.get("room_lines", []) or []
         computed_lines: list[dict[str, Any]] = []
         for idx, line in enumerate(raw_lines):
+            l_cgst_rate = float(line.get("cgst_rate", cgst_rate))
+            l_sgst_rate = float(line.get("sgst_rate", sgst_rate))
             calc = calculate_room_line(
                 days=float(line.get("days", 1)),
                 rate=float(line.get("rate", 0.0)),
                 extra_bed_amount=float(line.get("extra_bed_amount", 0.0)),
                 gst_enabled=gst_enabled,
-                cgst_rate=cgst_rate,
-                sgst_rate=sgst_rate,
+                cgst_rate=l_cgst_rate,
+                sgst_rate=l_sgst_rate,
             )
             computed_lines.append(
                 {
@@ -748,18 +978,46 @@ class Database:
                     "rate": max(0.0, float(line.get("rate", 0.0))),
                     "amount": calc["amount"],
                     "extra_bed_qty": max(0, int(line.get("extra_bed_qty", 0))),
+                    "extra_bed_rate": max(0.0, float(line.get("extra_bed_rate", 0.0))),
                     "extra_bed_amount": max(0.0, float(line.get("extra_bed_amount", 0.0))),
                     "taxable_amount": calc["taxable_amount"],
+                    "cgst_rate": l_cgst_rate,
+                    "sgst_rate": l_sgst_rate,
                     "cgst_amount": calc["cgst_amount"],
                     "sgst_amount": calc["sgst_amount"],
                     "line_total": calc["line_total"],
                 }
             )
 
+        raw_services = bill_data.get("service_lines", []) or []
+        computed_services: list[dict[str, Any]] = []
+        for idx, svc in enumerate(raw_services):
+            s_gst_rate = float(svc.get("gst_rate", cgst_rate + sgst_rate))
+            sc = calculate_service_line(
+                qty=float(svc.get("qty", 1)),
+                rate=float(svc.get("rate", 0.0)),
+                gst_enabled=gst_enabled,
+                gst_rate=s_gst_rate,
+            )
+            computed_services.append(
+                {
+                    "line_order": idx,
+                    "description": str(svc.get("description", "")).strip(),
+                    "hsn_code": str(svc.get("hsn_code", "9963")).strip() or "9963",
+                    "qty": max(0.0, float(svc.get("qty", 1))),
+                    "rate": max(0.0, float(svc.get("rate", 0.0))),
+                    "amount": sc["amount"],
+                    "gst_rate": s_gst_rate,
+                    "cgst_amount": sc["cgst_amount"],
+                    "sgst_amount": sc["sgst_amount"],
+                    "line_total": sc["line_total"],
+                }
+            )
+
         raw_payments = bill_data.get("payments", []) or []
         clean_payments: list[dict[str, Any]] = []
         for idx, pay in enumerate(raw_payments):
-            amt = max(0.0, round(float(pay.get("amount", 0.0)), 2))
+            amt = max(0.0, round_money(float(pay.get("amount", 0.0))))
             clean_payments.append(
                 {
                     "payment_order": idx,
@@ -769,11 +1027,23 @@ class Database:
                 }
             )
 
-        totals = calculate_bill_totals(computed_lines, clean_payments)
+        discount_type = str(bill_data.get("discount_type", "none")).strip().lower()
+        if discount_type not in ("none", "percent", "fixed"):
+            discount_type = "none"
+        discount_value = max(0.0, float(bill_data.get("discount_value", 0.0)))
+        round_off_enabled = bool(bill_data.get("round_off_enabled", False))
+
+        totals = calculate_bill_totals(
+            computed_lines,
+            clean_payments,
+            service_lines=computed_services,
+            discount_type=discount_type,
+            discount_value=discount_value,
+            round_off_enabled=round_off_enabled,
+        )
         raw_bill_date = str(bill_data.get("bill_date", "")).strip()
 
         with self.connect() as conn:
-            # Check duplicate invoice_no
             dup = conn.execute(
                 "SELECT id FROM bills WHERE invoice_no = ? AND (? IS NULL OR id != ?)",
                 (invoice_no, bill_id, bill_id),
@@ -789,6 +1059,8 @@ class Database:
                 guest_company=str(bill_data.get("guest_company", "")),
                 guest_contact=str(bill_data.get("guest_contact", "")),
                 guest_email=str(bill_data.get("guest_email", "")),
+                guest_address=str(bill_data.get("guest_address", "")),
+                guest_state=str(bill_data.get("guest_state", "")),
                 now=now,
             )
 
@@ -812,6 +1084,10 @@ class Database:
                 str(bill_data.get("guest_company", "")).strip(),
                 str(bill_data.get("guest_contact", "")).strip(),
                 str(bill_data.get("guest_email", "")).strip(),
+                str(bill_data.get("guest_address", "")).strip(),
+                str(bill_data.get("guest_state", "")).strip(),
+                str(bill_data.get("booking_source", "")).strip(),
+                str(bill_data.get("advance_note", "")).strip(),
                 str(bill_data.get("arrival_date", bill_date)).strip(),
                 str(bill_data.get("departure_date", bill_date)).strip(),
                 max(1, int(bill_data.get("total_persons", 1))),
@@ -820,6 +1096,12 @@ class Database:
                 1 if gst_enabled else 0,
                 cgst_rate,
                 sgst_rate,
+                discount_type,
+                discount_value,
+                totals["discount_amount"],
+                totals["round_off"],
+                max(0.0, float(bill_data.get("cancellation_charge", 0.0))),
+                str(bill_data.get("cancellation_note", "")).strip(),
                 totals["total_before_tax"],
                 totals["total_cgst"],
                 totals["total_sgst"],
@@ -836,17 +1118,19 @@ class Database:
                     INSERT INTO bills (
                         invoice_no, register_no, bill_date, customer_id,
                         guest_name, guest_gstin, guest_company, guest_contact, guest_email,
+                        guest_address, guest_state, booking_source, advance_note,
                         arrival_date, departure_date, total_persons, meal_plan, notes,
                         gst_enabled, cgst_rate, sgst_rate,
+                        discount_type, discount_value, discount_amount, round_off,
+                        cancellation_charge, cancellation_note,
                         total_before_tax, total_cgst, total_sgst, gst_amount, grand_total,
                         total_paid, balance_due, status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (*params, now, now),
                 )
                 saved_id = int(cur.lastrowid)
 
-                # Advance next_invoice_number past existing numbers when auto-generated sequence used
                 s_row = conn.execute(
                     "SELECT invoice_prefix, next_invoice_number, invoice_padding FROM settings WHERE id = 1"
                 ).fetchone()
@@ -857,7 +1141,6 @@ class Database:
                     used_set = {
                         r["invoice_no"] for r in conn.execute("SELECT invoice_no FROM bills").fetchall()
                     }
-                    # Find first free number starting at current next_invoice_number
                     while format_invoice_number(prefix, num, padding) in used_set:
                         num += 1
                     if num != int(s_row["next_invoice_number"]):
@@ -871,8 +1154,11 @@ class Database:
                     UPDATE bills SET
                         invoice_no = ?, register_no = ?, bill_date = ?, customer_id = ?,
                         guest_name = ?, guest_gstin = ?, guest_company = ?, guest_contact = ?, guest_email = ?,
+                        guest_address = ?, guest_state = ?, booking_source = ?, advance_note = ?,
                         arrival_date = ?, departure_date = ?, total_persons = ?, meal_plan = ?, notes = ?,
                         gst_enabled = ?, cgst_rate = ?, sgst_rate = ?,
+                        discount_type = ?, discount_value = ?, discount_amount = ?, round_off = ?,
+                        cancellation_charge = ?, cancellation_note = ?,
                         total_before_tax = ?, total_cgst = ?, total_sgst = ?, gst_amount = ?, grand_total = ?,
                         total_paid = ?, balance_due = ?, status = ?, updated_at = ?
                     WHERE id = ?
@@ -881,6 +1167,7 @@ class Database:
                 )
                 saved_id = bill_id
                 conn.execute("DELETE FROM bill_room_lines WHERE bill_id = ?", (saved_id,))
+                conn.execute("DELETE FROM bill_service_lines WHERE bill_id = ?", (saved_id,))
                 conn.execute("DELETE FROM bill_payments WHERE bill_id = ?", (saved_id,))
 
             for line in computed_lines:
@@ -889,9 +1176,9 @@ class Database:
                     INSERT INTO bill_room_lines (
                         bill_id, line_order, room_type, hsn_code,
                         checkin_datetime, checkout_datetime, days, rate, amount,
-                        extra_bed_qty, extra_bed_amount, taxable_amount,
-                        cgst_amount, sgst_amount, line_total
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        extra_bed_qty, extra_bed_rate, extra_bed_amount, taxable_amount,
+                        cgst_rate, sgst_rate, cgst_amount, sgst_amount, line_total
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         saved_id,
@@ -904,11 +1191,37 @@ class Database:
                         line["rate"],
                         line["amount"],
                         line["extra_bed_qty"],
+                        line["extra_bed_rate"],
                         line["extra_bed_amount"],
                         line["taxable_amount"],
+                        line["cgst_rate"],
+                        line["sgst_rate"],
                         line["cgst_amount"],
                         line["sgst_amount"],
                         line["line_total"],
+                    ),
+                )
+
+            for svc in computed_services:
+                conn.execute(
+                    """
+                    INSERT INTO bill_service_lines (
+                        bill_id, line_order, description, hsn_code, qty, rate, amount,
+                        gst_rate, cgst_amount, sgst_amount, line_total
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        saved_id,
+                        svc["line_order"],
+                        svc["description"],
+                        svc["hsn_code"],
+                        svc["qty"],
+                        svc["rate"],
+                        svc["amount"],
+                        svc["gst_rate"],
+                        svc["cgst_amount"],
+                        svc["sgst_amount"],
+                        svc["line_total"],
                     ),
                 )
 
@@ -928,7 +1241,6 @@ class Database:
                     ),
                 )
 
-            conn.commit()
             return saved_id
 
     def get_bill(self, bill_id: int) -> dict[str, Any] | None:
@@ -941,11 +1253,16 @@ class Database:
                 "SELECT * FROM bill_room_lines WHERE bill_id = ? ORDER BY line_order ASC, id ASC",
                 (bill_id,),
             ).fetchall()
+            services = conn.execute(
+                "SELECT * FROM bill_service_lines WHERE bill_id = ? ORDER BY line_order ASC, id ASC",
+                (bill_id,),
+            ).fetchall()
             payments = conn.execute(
                 "SELECT * FROM bill_payments WHERE bill_id = ? ORDER BY payment_order ASC, id ASC",
                 (bill_id,),
             ).fetchall()
             bill["room_lines"] = [dict(r) for r in lines]
+            bill["service_lines"] = [dict(r) for r in services]
             bill["payments"] = [dict(r) for r in payments]
             return bill
 

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import os
+import contextlib
+import sqlite3
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pytest
 
 from app.db import Database, DuplicateInvoiceError, InvalidBackupError
 from app.paths import get_db_path
+import main as app_main
 
 
 def test_platform_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -171,6 +173,174 @@ def test_bill_lifecycle_autofill_customer_and_filters(tmp_path: Path) -> None:
     assert after_cust_del is not None
     assert after_cust_del["customer_id"] is None
 
-    # Delete bill
-    db.delete_bill(bill_id)
+    # Soft delete moves to Recycle Bin; restore brings back; permanent delete removes
+    db.soft_delete_bill(bill_id)
+    assert len(db.list_bills()) == 0
+    assert len(db.list_bills(deleted_only=True)) == 1
+    db.restore_bill(bill_id)
+    assert len(db.list_bills()) == 1
+    db.permanently_delete_bill(bill_id)
     assert db.get_bill(bill_id) is None
+
+
+def test_connection_closes_and_rolls_back_on_error(tmp_path: Path) -> None:
+    db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+    with db.connect() as conn:
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 10000
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL = 1
+
+    with pytest.raises(RuntimeError):
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT INTO meal_plans (name, sort_order) VALUES ('TEMP_ROLLBACK', 99)"
+            )
+            raise RuntimeError("Force rollback")
+
+    # Connection closed cleanly and insert was rolled back
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+    assert all(m["name"] != "TEMP_ROLLBACK" for m in db.list_meal_plans())
+
+
+def test_invoice_no_skips_existing_including_cancelled_and_deleted(tmp_path: Path) -> None:
+    db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+    # Manually insert bills 037-00001 (Cancelled) and 037-00002 (Soft-deleted)
+    b1 = db.save_bill(
+        {
+            "invoice_no": "037-00001",
+            "guest_name": "Guest One",
+            "status": "Cancelled",
+            "arrival_date": "2026-12-09",
+            "departure_date": "2026-12-10",
+            "room_lines": [],
+            "payments": [],
+        }
+    )
+    b2 = db.save_bill(
+        {
+            "invoice_no": "037-00002",
+            "guest_name": "Guest Two",
+            "arrival_date": "2026-12-09",
+            "departure_date": "2026-12-10",
+            "room_lines": [],
+            "payments": [],
+        }
+    )
+    db.soft_delete_bill(b2)
+
+    # Reset next_invoice_number back to 1 manually to test skip behavior
+    s = db.get_settings()
+    s["next_invoice_number"] = 1
+    db.save_settings(s)
+
+    assert db.get_next_invoice_no() == "037-00003"
+    assert db.get_bill(b1)["status"] == "Cancelled"
+    assert len(db.list_bills(status_filter="Cancelled")) == 1
+
+
+def test_v1_to_v2_migration_preserves_existing_data(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_v1.db"
+    # Build a raw v1 schema database without status/deleted_at on bills
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+            INSERT INTO schema_migrations VALUES (1, '2026-01-01 00:00:00');
+            CREATE TABLE settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                hotel_name TEXT NOT NULL DEFAULT '',
+                logo_data BLOB,
+                logo_filename TEXT NOT NULL DEFAULT '',
+                address TEXT NOT NULL DEFAULT '',
+                phones TEXT NOT NULL DEFAULT '',
+                email TEXT NOT NULL DEFAULT '',
+                website TEXT NOT NULL DEFAULT '',
+                gstin TEXT NOT NULL DEFAULT '',
+                hsn_code TEXT NOT NULL DEFAULT '9963',
+                gst_enabled INTEGER NOT NULL DEFAULT 1,
+                cgst_rate REAL NOT NULL DEFAULT 2.5,
+                sgst_rate REAL NOT NULL DEFAULT 2.5,
+                invoice_prefix TEXT NOT NULL DEFAULT '037-',
+                next_invoice_number INTEGER NOT NULL DEFAULT 1,
+                invoice_padding INTEGER NOT NULL DEFAULT 5,
+                default_checkin_time TEXT NOT NULL DEFAULT '12:00 PM',
+                default_checkout_time TEXT NOT NULL DEFAULT '10:00 AM',
+                terms_policy TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO settings (id, hotel_name) VALUES (1, 'Legacy Palace');
+            CREATE TABLE room_types (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, default_rate REAL NOT NULL DEFAULT 0.0, hsn_code TEXT NOT NULL DEFAULT '9963', sort_order INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE meal_plans (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, sort_order INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE customers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, gstin TEXT NOT NULL DEFAULT '', company TEXT NOT NULL DEFAULT '', contact TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE bills (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                invoice_no TEXT NOT NULL UNIQUE,
+                register_no TEXT NOT NULL DEFAULT '',
+                bill_date TEXT NOT NULL,
+                customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL,
+                guest_name TEXT NOT NULL,
+                guest_gstin TEXT NOT NULL DEFAULT '',
+                guest_company TEXT NOT NULL DEFAULT '',
+                guest_contact TEXT NOT NULL DEFAULT '',
+                guest_email TEXT NOT NULL DEFAULT '',
+                arrival_date TEXT NOT NULL,
+                departure_date TEXT NOT NULL,
+                total_persons INTEGER NOT NULL DEFAULT 1,
+                meal_plan TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                gst_enabled INTEGER NOT NULL DEFAULT 1,
+                cgst_rate REAL NOT NULL DEFAULT 2.5,
+                sgst_rate REAL NOT NULL DEFAULT 2.5,
+                total_before_tax REAL NOT NULL DEFAULT 0.0,
+                total_cgst REAL NOT NULL DEFAULT 0.0,
+                total_sgst REAL NOT NULL DEFAULT 0.0,
+                gst_amount REAL NOT NULL DEFAULT 0.0,
+                grand_total REAL NOT NULL DEFAULT 0.0,
+                total_paid REAL NOT NULL DEFAULT 0.0,
+                balance_due REAL NOT NULL DEFAULT 0.0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO bills (invoice_no, bill_date, guest_name, arrival_date, departure_date, grand_total, created_at, updated_at)
+            VALUES ('037-00100', '2026-05-10', 'Legacy Guest', '2026-05-10', '2026-05-11', 2500.0, '2026-05-10', '2026-05-10');
+            CREATE TABLE bill_room_lines (id INTEGER PRIMARY KEY AUTOINCREMENT, bill_id INTEGER NOT NULL REFERENCES bills(id) ON DELETE CASCADE, line_order INTEGER NOT NULL DEFAULT 0, room_type TEXT NOT NULL DEFAULT '', hsn_code TEXT NOT NULL DEFAULT '9963', checkin_datetime TEXT NOT NULL, checkout_datetime TEXT NOT NULL, days REAL NOT NULL DEFAULT 1, rate REAL NOT NULL DEFAULT 0.0, amount REAL NOT NULL DEFAULT 0.0, extra_bed_qty INTEGER NOT NULL DEFAULT 0, extra_bed_amount REAL NOT NULL DEFAULT 0.0, taxable_amount REAL NOT NULL DEFAULT 0.0, cgst_amount REAL NOT NULL DEFAULT 0.0, sgst_amount REAL NOT NULL DEFAULT 0.0, line_total REAL NOT NULL DEFAULT 0.0);
+            CREATE TABLE bill_payments (id INTEGER PRIMARY KEY AUTOINCREMENT, bill_id INTEGER NOT NULL REFERENCES bills(id) ON DELETE CASCADE, payment_order INTEGER NOT NULL DEFAULT 0, payment_date TEXT NOT NULL, payment_type TEXT NOT NULL DEFAULT 'Cash', amount REAL NOT NULL DEFAULT 0.0);
+            """
+        )
+        conn.commit()
+
+    upgraded = Database(db_path=db_path, backups_dir=tmp_path / "backups")
+    assert upgraded.get_settings()["hotel_name"] == "Legacy Palace"
+    bills = upgraded.list_bills()
+    assert len(bills) == 1
+    assert bills[0]["invoice_no"] == "037-00100"
+    assert bills[0]["status"] == "Confirmed"
+    assert bills[0]["deleted_at"] is None
+
+
+def test_startup_missing_db_restore_and_logging(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("HOTEL_BILLING_DATA_DIR", str(tmp_path / "appdata"))
+    log_path = app_main.setup_logging()
+    assert log_path.parent.name == "logs"
+
+    db_path = tmp_path / "appdata" / "data.db"
+    backups_dir = tmp_path / "appdata" / "backups"
+    db = Database(db_path=db_path, backups_dir=backups_dir)
+    s = db.get_settings()
+    s["hotel_name"] = "Backup Restored Hotel"
+    db.save_settings(s)
+    db.perform_daily_backup(keep_last=10)
+
+    # Simulate missing data.db while backup exists
+    db_path.unlink()
+    for suffix in ("-wal", "-shm"):
+        side = Path(str(db_path) + suffix)
+        if side.exists():
+            side.unlink()
+
+    restored = app_main.check_restore_missing_database(
+        db_path, backups_dir, prompt_fn=lambda _p: True
+    )
+    assert restored is True
+    db2 = Database(db_path=db_path, backups_dir=backups_dir)
+    assert db2.get_settings()["hotel_name"] == "Backup Restored Hotel"

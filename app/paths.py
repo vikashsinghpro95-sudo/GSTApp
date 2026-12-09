@@ -41,6 +41,13 @@ def get_backups_dir() -> Path:
     return backups_dir
 
 
+def get_logs_dir() -> Path:
+    """Return the logs subfolder and ensure it exists."""
+    logs_dir = get_app_data_dir() / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    return logs_dir
+
+
 def get_resource_path(relative_path: str) -> Path:
     """Resolve resource paths in both dev mode and PyInstaller frozen bundles."""
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):

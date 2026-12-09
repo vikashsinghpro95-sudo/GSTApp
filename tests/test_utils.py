@@ -1,5 +1,7 @@
 """Unit tests for formatting, Indian number words, dates, and tax calculations."""
 
+import pytest
+
 from app.utils import (
     amount_in_words_indian,
     calculate_bill_totals,
@@ -9,6 +11,7 @@ from app.utils import (
     format_display_datetime,
     format_inr,
     format_invoice_number,
+    validate_invoice_no,
 )
 
 
@@ -32,9 +35,20 @@ def test_format_inr() -> None:
     assert format_inr(-4500.25) == "-4,500.25"
 
 
-def test_format_invoice_number() -> None:
+def test_format_invoice_number_and_validation() -> None:
     assert format_invoice_number("037-", 813, 5) == "037-00813"
     assert format_invoice_number("INV-", 1, 4) == "INV-0001"
+    assert validate_invoice_no("2026-27/001") == "2026-27/001"
+    assert validate_invoice_no("037-00813") == "037-00813"
+
+    with pytest.raises(ValueError):
+        validate_invoice_no("")
+    with pytest.raises(ValueError):
+        validate_invoice_no("A" * 17)
+    with pytest.raises(ValueError):
+        validate_invoice_no("037 00813")
+    with pytest.raises(ValueError):
+        validate_invoice_no("INV@123")
 
 
 def test_calculate_stay_days_and_display_dates() -> None:

@@ -1,18 +1,53 @@
-name: Build Windows EXE
+name: Build & Release HotelBilling
 
 on:
   push:
     branches:
       - main
       - master
+    tags:
+      - "v*"
   pull_request:
     branches:
       - main
       - master
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run automated tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          pytest -v
+
   build-windows:
+    needs: test
     runs-on: windows-latest
 
     steps:
@@ -28,33 +63,66 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
 
-      - name: Run automated tests
-        env:
-          QT_QPA_PLATFORM: offscreen
+      - name: Ensure app icon exists
+        shell: pwsh
         run: |
-          pytest -v
+          if (-not (Test-Path "assets\icon.ico")) {
+            python -c "from pathlib import Path; from PIL import Image; Path('assets').mkdir(exist_ok=True); img = Image.new('RGBA', (256, 256), (30, 58, 95, 255)); img.save('assets/icon.ico', format='ICO')"
+          }
 
-      - name: Build single-file Windows EXE with PyInstaller
+      - name: Build Windows --onedir bundle with PyInstaller
+        shell: cmd
         run: |
-          pyinstaller --noconfirm --clean --onefile --windowed --name HotelBilling ^
+          pyinstaller --noconfirm --clean --onedir --windowed --name HotelBilling ^
+            --icon assets\icon.ico ^
+            --version-file installer\version_info.txt ^
+            --add-data "assets;assets" ^
             --hidden-import PySide6.QtPdf ^
             --hidden-import PySide6.QtPrintSupport ^
-            --hidden-import PIL._tkinter_finder ^
+            --hidden-import PySide6.QtCharts ^
             --collect-all reportlab ^
             main.py
-        shell: cmd
 
-      - name: Verify HotelBilling.exe exists
+      - name: Create portable zip archive
+        shell: pwsh
         run: |
-          if not exist "dist\HotelBilling.exe" exit /b 1
-          dir dist
-        shell: cmd
+          if (-not (Test-Path "dist\HotelBilling\HotelBilling.exe")) { exit 1 }
+          Compress-Archive -Path "dist\HotelBilling\*" -DestinationPath "dist\HotelBilling-Windows-Portable.zip" -Force
 
-      - name: Upload HotelBilling.exe artifact
+      - name: Ensure Inno Setup is installed and compile installer
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $defaultPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $iscc = $defaultPath
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            }
+          } else {
+            $iscc = $iscc.Source
+          }
+          & "$iscc" "installer\HotelBilling.iss"
+          Get-ChildItem "dist\installer"
+
+      - name: Upload Windows Portable Zip & Installer artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: HotelBilling-Windows-EXE
-          path: dist/HotelBilling.exe
+          name: HotelBilling-Windows-Build
+          path: |
+            dist/HotelBilling-Windows-Portable.zip
+            dist/installer/*.exe
           retention-days: 30
+
+      - name: Create GitHub Release for v* tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/HotelBilling-Windows-Portable.zip
+            dist/installer/*.exe

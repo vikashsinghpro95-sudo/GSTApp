@@ -15,58 +15,78 @@ except Exception:
     HAS_QT_PDF = False
 
 
+def _cleanup_file(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def print_pdf_file(
     parent: QtWidgets.QWidget,
     pdf_path: Path,
     job_title: str = "Hotel Booking Voucher",
+    delete_after: bool = False,
 ) -> bool:
-    """Print a generated PDF using the native OS print dialog."""
+    """Print a generated PDF using the native OS print dialog and release file handles."""
+    pdf_path = Path(pdf_path)
     if not HAS_QT_PDF:
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(pdf_path)))
         return True
 
     doc = QtPdf.QPdfDocument(parent)
-    status = doc.load(str(pdf_path))
-    if status != QtPdf.QPdfDocument.Error.None_ or doc.pageCount() <= 0:
-        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(pdf_path)))
-        return True
-
-    printer = QtPrintSupport.QPrinter(QtPrintSupport.QPrinter.PrinterMode.HighResolution)
-    printer.setDocName(job_title)
-    printer.setPageSize(QtGui.QPageSize(QtGui.QPageSize.PageSizeId.A4))
-
-    dlg = QtPrintSupport.QPrintDialog(printer, parent)
-    dlg.setWindowTitle(f"Print - {job_title}")
-    if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
-        return False
-
-    painter = QtGui.QPainter()
-    if not painter.begin(printer):
-        QtWidgets.QMessageBox.warning(parent, "Print Error", "Could not start printing on the selected printer.")
-        return False
-
     try:
-        page_rect = printer.pageRect(QtPrintSupport.QPrinter.Unit.DevicePixel)
-        target_w = max(1, int(page_rect.width()))
-        target_h = max(1, int(page_rect.height()))
+        status = doc.load(str(pdf_path))
+        if status != QtPdf.QPdfDocument.Error.None_ or doc.pageCount() <= 0:
+            doc.close()
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(pdf_path)))
+            return True
 
-        for idx in range(doc.pageCount()):
-            if idx > 0:
-                printer.newPage()
-            img = doc.render(idx, QtCore.QSize(target_w, target_h))
-            if not img.isNull():
-                scaled = img.scaled(
-                    target_w,
-                    target_h,
-                    QtCore.Qt.AspectRatioMode.KeepAspectRatio,
-                    QtCore.Qt.TransformationMode.SmoothTransformation,
-                )
-                x = (target_w - scaled.width()) // 2
-                y = (target_h - scaled.height()) // 2
-                painter.drawImage(x, y, scaled)
+        printer = QtPrintSupport.QPrinter(QtPrintSupport.QPrinter.PrinterMode.HighResolution)
+        printer.setDocName(job_title)
+        printer.setPageSize(QtGui.QPageSize(QtGui.QPageSize.PageSizeId.A4))
+
+        dlg = QtPrintSupport.QPrintDialog(printer, parent)
+        dlg.setWindowTitle(f"Print - {job_title}")
+        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return False
+
+        painter = QtGui.QPainter()
+        if not painter.begin(printer):
+            QtWidgets.QMessageBox.warning(
+                parent, "Print Error", "Could not start printing on the selected printer."
+            )
+            return False
+
+        try:
+            page_rect = printer.pageRect(QtPrintSupport.QPrinter.Unit.DevicePixel)
+            target_w = max(1, int(page_rect.width()))
+            target_h = max(1, int(page_rect.height()))
+
+            for idx in range(doc.pageCount()):
+                if idx > 0:
+                    printer.newPage()
+                img = doc.render(idx, QtCore.QSize(target_w, target_h))
+                if not img.isNull():
+                    scaled = img.scaled(
+                        target_w,
+                        target_h,
+                        QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                        QtCore.Qt.TransformationMode.SmoothTransformation,
+                    )
+                    x = (target_w - scaled.width()) // 2
+                    y = (target_h - scaled.height()) // 2
+                    painter.drawImage(x, y, scaled)
+        finally:
+            painter.end()
+        return True
     finally:
-        painter.end()
-    return True
+        try:
+            doc.close()
+        except Exception:
+            pass
+        if delete_after:
+            _cleanup_file(pdf_path)
 
 
 class PdfPreviewDialog(QtWidgets.QDialog):
@@ -77,10 +97,13 @@ class PdfPreviewDialog(QtWidgets.QDialog):
         pdf_path: Path,
         suggested_filename: str,
         parent: QtWidgets.QWidget | None = None,
+        cleanup_temp: bool = False,
     ) -> None:
         super().__init__(parent)
         self.pdf_path = Path(pdf_path)
         self.suggested_filename = suggested_filename
+        self._cleanup_temp = cleanup_temp
+        self._cleaned = False
         self._zoom = 1.25
         self._doc = QtPdf.QPdfDocument(self) if HAS_QT_PDF else None
 
@@ -142,6 +165,24 @@ class PdfPreviewDialog(QtWidgets.QDialog):
 
         self._load_and_render()
 
+    def _release_resources(self) -> None:
+        if self._doc is not None:
+            try:
+                self._doc.close()
+            except Exception:
+                pass
+        if self._cleanup_temp and not self._cleaned:
+            self._cleaned = True
+            _cleanup_file(self.pdf_path)
+
+    def done(self, result: int) -> None:
+        self._release_resources()
+        super().done(result)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._release_resources()
+        super().closeEvent(event)
+
     def _set_zoom(self, new_zoom: float) -> None:
         self._zoom = max(0.6, min(2.5, new_zoom))
         self._render_pages()
@@ -199,4 +240,4 @@ class PdfPreviewDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.information(self, "PDF Saved", f"Saved PDF to:\n{dest}")
 
     def _on_print(self) -> None:
-        print_pdf_file(self, self.pdf_path, self.suggested_filename)
+        print_pdf_file(self, self.pdf_path, self.suggested_filename, delete_after=False)

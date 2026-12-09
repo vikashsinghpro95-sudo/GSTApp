@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
+from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from app.paths import get_backups_dir, get_db_path
-from app.utils import calculate_bill_totals, calculate_room_line, format_invoice_number
+from app.utils import (
+    BILL_STATUSES,
+    calculate_bill_totals,
+    calculate_room_line,
+    format_invoice_number,
+    validate_invoice_no,
+)
 
 
 DEFAULT_TERMS_POLICY = """1. Standard Check-In time is 12:00 PM and Check-Out time is 10:00 AM.
@@ -48,6 +56,17 @@ def _now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def find_latest_backup(backups_dir: Path | None = None) -> Path | None:
+    """Return the newest .db backup file in backups_dir, or None if none exist."""
+    bdir = Path(backups_dir) if backups_dir is not None else get_backups_dir()
+    if not bdir.exists():
+        return None
+    candidates = [p for p in bdir.glob("*.db") if p.is_file()]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: (p.stat().st_mtime, p.name))
+
+
 class Database:
     """Thread-safe-per-call SQLite repository with schema migrations and backup support."""
 
@@ -58,11 +77,26 @@ class Database:
         self.backups_dir.mkdir(parents=True, exist_ok=True)
         self.initialize()
 
-    def connect(self) -> sqlite3.Connection:
+    def _open_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 10000;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
         return conn
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        """Context manager that commits on success, rolls back on error, and always closes."""
+        conn = self._open_connection()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def initialize(self) -> None:
         """Create schema if needed and run pending migrations."""
@@ -79,6 +113,7 @@ class Database:
             current = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()[0]
             migrations = [
                 (1, self._migrate_v1),
+                (2, self._migrate_v2),
             ]
             for version, fn in migrations:
                 if version > current:
@@ -87,7 +122,6 @@ class Database:
                         "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                         (version, _now_iso()),
                     )
-            conn.commit()
 
     def _migrate_v1(self, conn: sqlite3.Connection) -> None:
         conn.executescript(
@@ -242,6 +276,16 @@ class Database:
                     (name, idx),
                 )
 
+    def _migrate_v2(self, conn: sqlite3.Connection) -> None:
+        """Add bill status and soft-delete (Recycle Bin) support."""
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(bills)").fetchall()}
+        if "status" not in cols:
+            conn.execute("ALTER TABLE bills ADD COLUMN status TEXT NOT NULL DEFAULT 'Confirmed'")
+        if "deleted_at" not in cols:
+            conn.execute("ALTER TABLE bills ADD COLUMN deleted_at TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_bills_deleted_at ON bills(deleted_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_bills_status ON bills(status)")
+
     # ------------------------------------------------------------------
     # Backups (Daily Auto-backup + Export / Import)
     # ------------------------------------------------------------------
@@ -251,11 +295,8 @@ class Database:
         if temp_dest.exists():
             temp_dest.unlink()
         with self.connect() as src_conn:
-            dst_conn = sqlite3.connect(str(temp_dest))
-            try:
+            with contextlib.closing(sqlite3.connect(str(temp_dest))) as dst_conn:
                 src_conn.backup(dst_conn)
-            finally:
-                dst_conn.close()
         temp_dest.replace(dest_path)
         return dest_path
 
@@ -296,7 +337,7 @@ class Database:
         """Write a clean atomic SQLite snapshot to the user-specified path."""
         return self._backup_to_path(Path(dest_path))
 
-    def import_backup(self, source_path: Path) -> None:
+    def import_backup(self, source_path: Path, save_safety_backup: bool = True) -> None:
         """Validate a backup SQLite DB, save a safety backup, replace active DB, and migrate."""
         src = Path(source_path)
         if not src.exists() or not src.is_file():
@@ -304,8 +345,7 @@ class Database:
 
         required_tables = {"settings", "bills", "bill_room_lines", "bill_payments", "customers"}
         try:
-            check_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
-            try:
+            with contextlib.closing(sqlite3.connect(f"file:{src}?mode=ro", uri=True)) as check_conn:
                 integrity = check_conn.execute("PRAGMA quick_check;").fetchone()
                 if not integrity or integrity[0] != "ok":
                     raise InvalidBackupError("Selected file failed SQLite integrity check.")
@@ -318,26 +358,19 @@ class Database:
                     raise InvalidBackupError(
                         f"Selected database is missing required tables: {', '.join(missing)}"
                     )
-            finally:
-                check_conn.close()
         except sqlite3.DatabaseError as exc:
             raise InvalidBackupError(f"Invalid SQLite database file: {exc}") from exc
 
-        # Save a safety snapshot before overwriting active database
-        safety_name = f"pre_import_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
-        self._backup_to_path(self.backups_dir / safety_name)
+        if save_safety_backup and self.db_path.exists():
+            safety_name = f"pre_import_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
+            self._backup_to_path(self.backups_dir / safety_name)
 
-        # Clean up any leftover WAL/SHM files cleanly by backing up src directly into a clean db file
         temp_db = self.db_path.with_suffix(".import_tmp")
         if temp_db.exists():
             temp_db.unlink()
-        src_conn = sqlite3.connect(str(src))
-        dst_conn = sqlite3.connect(str(temp_db))
-        try:
-            src_conn.backup(dst_conn)
-        finally:
-            dst_conn.close()
-            src_conn.close()
+        with contextlib.closing(sqlite3.connect(str(src))) as src_conn:
+            with contextlib.closing(sqlite3.connect(str(temp_db))) as dst_conn:
+                src_conn.backup(dst_conn)
 
         for suffix in ("-wal", "-shm"):
             sidecar = Path(str(self.db_path) + suffix)
@@ -410,12 +443,20 @@ class Database:
             conn.commit()
 
     def get_next_invoice_no(self) -> str:
-        s = self.get_settings()
-        return format_invoice_number(
-            s.get("invoice_prefix", "037-"),
-            int(s.get("next_invoice_number", 1)),
-            int(s.get("invoice_padding", 5)),
-        )
+        with self.connect() as conn:
+            s = dict(conn.execute("SELECT * FROM settings WHERE id = 1").fetchone() or {})
+            prefix = str(s.get("invoice_prefix", "037-"))
+            num = max(1, int(s.get("next_invoice_number", 1)))
+            padding = max(1, int(s.get("invoice_padding", 5)))
+            existing = {
+                row["invoice_no"] for row in conn.execute("SELECT invoice_no FROM bills").fetchall()
+            }
+            for _ in range(100_000):
+                candidate = format_invoice_number(prefix, num, padding)
+                if candidate not in existing:
+                    return candidate
+                num += 1
+            return format_invoice_number(prefix, num, padding)
 
     def list_room_types(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
@@ -483,7 +524,7 @@ class Database:
                     COUNT(b.id) AS bill_count,
                     COALESCE(SUM(b.grand_total), 0.0) AS total_billed
                 FROM customers c
-                LEFT JOIN bills b ON b.customer_id = c.id
+                LEFT JOIN bills b ON b.customer_id = c.id AND b.deleted_at IS NULL
                 WHERE (
                     ? = '%%'
                     OR LOWER(c.name) LIKE ?
@@ -640,13 +681,15 @@ class Database:
     def save_bill(self, bill_data: dict[str, Any], bill_id: int | None = None) -> int:
         """Create or update a bill with its room lines, payments, and auto-saved customer."""
         now = _now_iso()
-        invoice_no = str(bill_data.get("invoice_no", "")).strip()
-        if not invoice_no:
-            raise ValueError("Invoice number is required.")
+        invoice_no = validate_invoice_no(str(bill_data.get("invoice_no", "")))
 
         guest_name = str(bill_data.get("guest_name", "")).strip()
         if not guest_name:
             raise ValueError("Guest name is required.")
+
+        status = str(bill_data.get("status", "Confirmed")).strip() or "Confirmed"
+        if status not in BILL_STATUSES:
+            status = "Confirmed"
 
         gst_enabled = bool(bill_data.get("gst_enabled", True))
         cgst_rate = float(bill_data.get("cgst_rate", 2.5))
@@ -696,7 +739,7 @@ class Database:
             )
 
         totals = calculate_bill_totals(computed_lines, clean_payments)
-        bill_date = str(bill_data.get("bill_date", "")).strip() or date.today().strftime("%Y-%m-%d")
+        raw_bill_date = str(bill_data.get("bill_date", "")).strip()
 
         with self.connect() as conn:
             # Check duplicate invoice_no
@@ -717,6 +760,16 @@ class Database:
                 guest_email=str(bill_data.get("guest_email", "")),
                 now=now,
             )
+
+            bill_date = raw_bill_date
+            if bill_id is not None and not bill_date:
+                existing_row = conn.execute(
+                    "SELECT bill_date FROM bills WHERE id = ?", (bill_id,)
+                ).fetchone()
+                if existing_row:
+                    bill_date = existing_row["bill_date"]
+            if not bill_date:
+                bill_date = date.today().strftime("%Y-%m-%d")
 
             params = (
                 invoice_no,
@@ -743,6 +796,7 @@ class Database:
                 totals["grand_total"],
                 totals["total_paid"],
                 totals["balance_due"],
+                status,
             )
 
             if bill_id is None:
@@ -754,27 +808,31 @@ class Database:
                         arrival_date, departure_date, total_persons, meal_plan, notes,
                         gst_enabled, cgst_rate, sgst_rate,
                         total_before_tax, total_cgst, total_sgst, gst_amount, grand_total,
-                        total_paid, balance_due, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        total_paid, balance_due, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (*params, now, now),
                 )
                 saved_id = int(cur.lastrowid)
 
-                # Advance next_invoice_number if this new bill used the auto-generated sequence
+                # Advance next_invoice_number past existing numbers when auto-generated sequence used
                 s_row = conn.execute(
                     "SELECT invoice_prefix, next_invoice_number, invoice_padding FROM settings WHERE id = 1"
                 ).fetchone()
                 if s_row:
-                    expected = format_invoice_number(
-                        s_row["invoice_prefix"],
-                        int(s_row["next_invoice_number"]),
-                        int(s_row["invoice_padding"]),
-                    )
-                    if invoice_no == expected:
+                    prefix = str(s_row["invoice_prefix"])
+                    num = int(s_row["next_invoice_number"])
+                    padding = int(s_row["invoice_padding"])
+                    used_set = {
+                        r["invoice_no"] for r in conn.execute("SELECT invoice_no FROM bills").fetchall()
+                    }
+                    # Find first free number starting at current next_invoice_number
+                    while format_invoice_number(prefix, num, padding) in used_set:
+                        num += 1
+                    if num != int(s_row["next_invoice_number"]):
                         conn.execute(
-                            "UPDATE settings SET next_invoice_number = next_invoice_number + 1, updated_at = ? WHERE id = 1",
-                            (now,),
+                            "UPDATE settings SET next_invoice_number = ?, updated_at = ? WHERE id = 1",
+                            (num, now),
                         )
             else:
                 conn.execute(
@@ -785,7 +843,7 @@ class Database:
                         arrival_date = ?, departure_date = ?, total_persons = ?, meal_plan = ?, notes = ?,
                         gst_enabled = ?, cgst_rate = ?, sgst_rate = ?,
                         total_before_tax = ?, total_cgst = ?, total_sgst = ?, gst_amount = ?, grand_total = ?,
-                        total_paid = ?, balance_due = ?, updated_at = ?
+                        total_paid = ?, balance_due = ?, status = ?, updated_at = ?
                     WHERE id = ?
                     """,
                     (*params, now, bill_id),
@@ -867,9 +925,13 @@ class Database:
         date_from: str = "",
         date_to: str = "",
         balance_filter: str = "all",
+        status_filter: str = "all",
+        deleted_only: bool = False,
     ) -> list[dict[str, Any]]:
-        """Filter bills by search query, arrival/bill date range, and balance status."""
-        clauses: list[str] = ["1 = 1"]
+        """Filter bills by search query, arrival date range, balance status, bill status, or trash state."""
+        clauses: list[str] = [
+            "b.deleted_at IS NOT NULL" if deleted_only else "b.deleted_at IS NULL"
+        ]
         params: list[Any] = []
 
         q = search.strip().lower()
@@ -898,6 +960,10 @@ class Database:
         elif balance_filter == "paid":
             clauses.append("b.balance_due <= 0.009")
 
+        if status_filter and status_filter != "all":
+            clauses.append("b.status = ?")
+            params.append(status_filter)
+
         where_sql = " AND ".join(clauses)
         with self.connect() as conn:
             rows = conn.execute(
@@ -915,10 +981,29 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def delete_bill(self, bill_id: int) -> None:
+    def soft_delete_bill(self, bill_id: int) -> None:
+        now = _now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE bills SET deleted_at = ?, updated_at = ? WHERE id = ?",
+                (now, now, bill_id),
+            )
+
+    def restore_bill(self, bill_id: int) -> None:
+        now = _now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE bills SET deleted_at = NULL, updated_at = ? WHERE id = ?",
+                (now, bill_id),
+            )
+
+    def permanently_delete_bill(self, bill_id: int) -> None:
         with self.connect() as conn:
             conn.execute("DELETE FROM bills WHERE id = ?", (bill_id,))
-            conn.commit()
+
+    def delete_bill(self, bill_id: int) -> None:
+        """Soft-delete a bill into the Recycle Bin."""
+        self.soft_delete_bill(bill_id)
 
     def get_dashboard_summary(self, today_iso: str | None = None) -> dict[str, Any]:
         today_str = today_iso or date.today().strftime("%Y-%m-%d")
@@ -932,6 +1017,7 @@ class Database:
                     COALESCE(SUM(CASE WHEN balance_due > 0.009 THEN balance_due ELSE 0.0 END), 0.0) AS pending_balance,
                     COALESCE(SUM(CASE WHEN balance_due > 0.009 THEN 1 ELSE 0 END), 0) AS pending_count
                 FROM bills
+                WHERE deleted_at IS NULL AND status != 'Cancelled'
                 """
             ).fetchone()
 
@@ -942,7 +1028,7 @@ class Database:
                     COALESCE(GROUP_CONCAT(DISTINCT l.room_type), '') AS room_summary
                 FROM bills b
                 LEFT JOIN bill_room_lines l ON l.bill_id = b.id
-                WHERE b.arrival_date = ?
+                WHERE b.deleted_at IS NULL AND b.status != 'Cancelled' AND b.arrival_date = ?
                 GROUP BY b.id
                 ORDER BY b.id DESC
                 """,
@@ -956,7 +1042,7 @@ class Database:
                     COALESCE(GROUP_CONCAT(DISTINCT l.room_type), '') AS room_summary
                 FROM bills b
                 LEFT JOIN bill_room_lines l ON l.bill_id = b.id
-                WHERE b.balance_due > 0.009
+                WHERE b.deleted_at IS NULL AND b.status != 'Cancelled' AND b.balance_due > 0.009
                 GROUP BY b.id
                 ORDER BY b.arrival_date DESC, b.id DESC
                 LIMIT 25
@@ -970,6 +1056,7 @@ class Database:
                     COALESCE(GROUP_CONCAT(DISTINCT l.room_type), '') AS room_summary
                 FROM bills b
                 LEFT JOIN bill_room_lines l ON l.bill_id = b.id
+                WHERE b.deleted_at IS NULL
                 GROUP BY b.id
                 ORDER BY b.updated_at DESC, b.id DESC
                 LIMIT 15

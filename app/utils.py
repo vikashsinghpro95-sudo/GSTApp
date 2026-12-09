@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
 from typing import Iterable, Mapping, Any
+
+BILL_STATUSES = ("Draft", "Confirmed", "Checked-in", "Checked-out", "Cancelled")
+_INVOICE_NO_RE = re.compile(r"^[A-Za-z0-9/-]{1,16}$")
 
 
 _ONES = [
@@ -142,6 +146,20 @@ def format_invoice_number(prefix: str, number: int, padding: int = 5) -> str:
     """Format an invoice number like '037-00813'."""
     num_str = str(max(0, int(number))).zfill(max(1, int(padding)))
     return f"{prefix}{num_str}"
+
+
+def validate_invoice_no(invoice_no: str) -> str:
+    """Validate invoice number: non-empty, max 16 chars, letters/digits/'-'/'/' only."""
+    cleaned = (invoice_no or "").strip()
+    if not cleaned:
+        raise ValueError("Invoice number is required.")
+    if len(cleaned) > 16:
+        raise ValueError("Invoice number must be at most 16 characters.")
+    if not _INVOICE_NO_RE.match(cleaned):
+        raise ValueError(
+            "Invoice number may only contain letters, digits, '-' and '/' (max 16 characters)."
+        )
+    return cleaned
 
 
 def parse_iso_date(value: str) -> date:

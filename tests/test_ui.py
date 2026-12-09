@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+import tempfile
 
 from PySide6 import QtCore, QtWidgets
 
 from app.db import Database
+from app.pdf_generator import generate_booking_voucher_pdf
 from app.ui.main_window import MainWindow
+from app.ui.pdf_preview import PdfPreviewDialog
 from app.ui.theme import apply_app_theme
 
 
@@ -120,10 +123,56 @@ def test_bill_editor_calculations_autofill_and_duplicate(tmp_path: Path) -> None
     # Verify Bills List and Dashboard populated cleanly
     win._switch_page(win.PAGE_BILLS_LIST)
     assert win.bills_list_page.table.rowCount() == 1
+
+    # Soft delete and Recycle Bin restore check via UI
+    db.soft_delete_bill(saved_id)
+    win.bills_list_page.refresh()
+    assert win.bills_list_page.table.rowCount() == 0
+    win.bills_list_page.recycle_toggle_btn.setChecked(True)
+    assert win.bills_list_page.table.rowCount() == 1
+    win.bills_list_page.table.selectRow(0)
+    win.bills_list_page._on_restore()
+    assert win.bills_list_page.table.rowCount() == 0
+    win.bills_list_page.recycle_toggle_btn.setChecked(False)
+    assert win.bills_list_page.table.rowCount() == 1
+
     win._switch_page(win.PAGE_DASHBOARD)
     win._switch_page(win.PAGE_CUSTOMERS)
     assert win.customers_page.table.rowCount() == 1
     win._switch_page(win.PAGE_SETTINGS)
 
     app.processEvents()
+    win.close()
+
+
+def test_bill_editor_preserves_bill_date_and_preview_cleans_temp_file(tmp_path: Path) -> None:
+    app = _get_app()
+    db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+    bid = db.save_bill(
+        {
+            "invoice_no": "037-00501",
+            "bill_date": "2025-04-15",
+            "guest_name": "Old Invoice Guest",
+            "arrival_date": "2025-04-15",
+            "departure_date": "2025-04-16",
+            "room_lines": [],
+            "payments": [],
+        }
+    )
+
+    win = MainWindow(db)
+    win.open_edit_bill(bid)
+    payload = win.bill_editor_page.build_bill_payload()
+    assert payload["bill_date"] == "2025-04-15"
+
+    # Preview dialog closes QPdfDocument and deletes temp file on close
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tmp_pdf = Path(tf.name)
+    generate_booking_voucher_pdf(db.get_bill(bid), db.get_settings(), tmp_pdf)
+    assert tmp_pdf.exists()
+    dlg = PdfPreviewDialog(tmp_pdf, "test.pdf", parent=win, cleanup_temp=True)
+    dlg.accept()
+    app.processEvents()
+    assert not tmp_pdf.exists()
+
     win.close()

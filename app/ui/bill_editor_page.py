@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
+import tempfile
 from typing import Any
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from app.db import Database, DuplicateInvoiceError
-from app.paths import get_app_data_dir
 from app.pdf_generator import generate_booking_voucher_pdf
 from app.ui.pdf_preview import PdfPreviewDialog, print_pdf_file
 from app.ui.widgets import (
@@ -25,6 +25,7 @@ from app.ui.widgets import (
     show_info,
 )
 from app.utils import (
+    BILL_STATUSES,
     amount_in_words_indian,
     calculate_bill_totals,
     calculate_room_line,
@@ -33,6 +34,7 @@ from app.utils import (
     parse_iso_date,
     parse_iso_datetime,
     parse_time_12h,
+    validate_invoice_no,
 )
 
 PAYMENT_TYPES = ["Cash", "UPI", "Card", "Bank"]
@@ -47,6 +49,7 @@ class BillEditorPage(QtWidgets.QWidget):
         super().__init__(parent)
         self.db = db
         self._bill_id: int | None = None
+        self._bill_date: str = date.today().strftime("%Y-%m-%d")
         self._customer_id: int | None = None
         self._selected_customer_name: str = ""
         self._loading = False
@@ -243,6 +246,11 @@ class BillEditorPage(QtWidgets.QWidget):
         self.persons_spin.setRange(1, 500)
         self.persons_spin.valueChanged.connect(self._mark_dirty)
 
+        self.status_combo = NoWheelComboBox(self)
+        self.status_combo.addItems(list(BILL_STATUSES))
+        self.status_combo.setCurrentText("Confirmed")
+        self.status_combo.currentTextChanged.connect(self._mark_dirty)
+
         self.gst_enabled_chk = QtWidgets.QCheckBox("Apply GST", self)
         self.gst_enabled_chk.toggled.connect(self._on_gst_toggled)
 
@@ -251,6 +259,7 @@ class BillEditorPage(QtWidgets.QWidget):
         i_form.addRow("Arrival Date", self.arrival_date_edit)
         i_form.addRow("Departure Date", self.departure_date_edit)
         i_form.addRow("Total Persons", self.persons_spin)
+        i_form.addRow("Booking Status", self.status_combo)
         i_form.addRow("Tax Setting", self.gst_enabled_chk)
         invoice_card.main_layout.addLayout(i_form)
 
@@ -482,6 +491,7 @@ class BillEditorPage(QtWidgets.QWidget):
         self._loading = True
         try:
             self._bill_id = None
+            self._bill_date = date.today().strftime("%Y-%m-%d")
             self._customer_id = None
             self._selected_customer_name = ""
 
@@ -498,6 +508,7 @@ class BillEditorPage(QtWidgets.QWidget):
             self.arrival_date_edit.setDate(today_q)
             self.departure_date_edit.setDate(today_q.addDays(1))
             self.persons_spin.setValue(1)
+            self.status_combo.setCurrentText("Confirmed")
 
             self._cgst_rate = float(self._settings.get("cgst_rate", 2.5))
             self._sgst_rate = float(self._settings.get("sgst_rate", 2.5))
@@ -539,6 +550,11 @@ class BillEditorPage(QtWidgets.QWidget):
         self._loading = True
         try:
             self._bill_id = None if as_duplicate else int(bill["id"])
+            self._bill_date = (
+                date.today().strftime("%Y-%m-%d")
+                if as_duplicate
+                else (str(bill.get("bill_date", "")).strip() or date.today().strftime("%Y-%m-%d"))
+            )
             self._customer_id = bill.get("customer_id")
             self._selected_customer_name = bill.get("guest_name", "") if self._customer_id else ""
 
@@ -560,6 +576,10 @@ class BillEditorPage(QtWidgets.QWidget):
             self.arrival_date_edit.setDate(QtCore.QDate(arr_d.year, arr_d.month, arr_d.day))
             self.departure_date_edit.setDate(QtCore.QDate(dep_d.year, dep_d.month, dep_d.day))
             self.persons_spin.setValue(max(1, int(bill.get("total_persons", 1))))
+            status_val = "Confirmed" if as_duplicate else str(bill.get("status", "Confirmed"))
+            if self.status_combo.findText(status_val) < 0:
+                status_val = "Confirmed"
+            self.status_combo.setCurrentText(status_val)
 
             if as_duplicate:
                 self._cgst_rate = float(self._settings.get("cgst_rate", 2.5))
@@ -1049,7 +1069,8 @@ class BillEditorPage(QtWidgets.QWidget):
             "id": self._bill_id,
             "invoice_no": self.invoice_no_edit.text().strip(),
             "register_no": self.register_no_edit.text().strip(),
-            "bill_date": date.today().strftime("%Y-%m-%d"),
+            "bill_date": self._bill_date,
+            "status": self.status_combo.currentText(),
             "customer_id": self._customer_id,
             "guest_name": self.guest_name_edit.text().strip(),
             "guest_gstin": self.guest_gstin_edit.text().strip().upper(),
@@ -1089,8 +1110,10 @@ class BillEditorPage(QtWidgets.QWidget):
             show_error(self, "Missing Guest Name", "Please enter the Guest Name before saving.")
             self.guest_name_edit.setFocus()
             return None
-        if not payload["invoice_no"]:
-            show_error(self, "Missing Invoice No", "Please enter an Invoice Number before saving.")
+        try:
+            payload["invoice_no"] = validate_invoice_no(payload["invoice_no"])
+        except ValueError as exc:
+            show_error(self, "Invalid Invoice No", str(exc))
             self.invoice_no_edit.setFocus()
             return None
 
@@ -1126,12 +1149,15 @@ class BillEditorPage(QtWidgets.QWidget):
             payload["guest_name"] = "-"
         if not payload["invoice_no"]:
             payload["invoice_no"] = "DRAFT"
-        tmp_path = get_app_data_dir() / "_voucher_preview.pdf"
+        with tempfile.NamedTemporaryFile(
+            suffix=".pdf", prefix="hb_voucher_", delete=False
+        ) as tmp:
+            tmp_path = Path(tmp.name)
         return generate_booking_voucher_pdf(payload, self.db.get_settings(), tmp_path)
 
     def preview_pdf(self) -> None:
         tmp_pdf = self._generate_temp_pdf()
-        dlg = PdfPreviewDialog(tmp_pdf, self._suggested_pdf_name(), parent=self)
+        dlg = PdfPreviewDialog(tmp_pdf, self._suggested_pdf_name(), parent=self, cleanup_temp=True)
         dlg.exec()
 
     def save_as_pdf(self) -> None:
@@ -1160,4 +1186,4 @@ class BillEditorPage(QtWidgets.QWidget):
             if self.save_bill() is None:
                 return
         tmp_pdf = self._generate_temp_pdf()
-        print_pdf_file(self, tmp_pdf, self._suggested_pdf_name())
+        print_pdf_file(self, tmp_pdf, self._suggested_pdf_name(), delete_after=True)

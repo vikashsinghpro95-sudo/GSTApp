@@ -1,55 +1,85 @@
 # Hotel Billing Software
 
-Cross-platform desktop Hotel Billing & Booking Voucher application built with Python, PySide6 (Qt 6), SQLite, and ReportLab — developed and tested on macOS and packaged as a standalone `HotelBilling.exe` for Windows via GitHub Actions.
+Cross-platform desktop Hotel GST Billing & Booking Voucher application built with Python 3.11+, PySide6 (Qt 6), SQLite, and ReportLab — developed and tested on macOS and packaged as an Inno Setup Windows installer + portable build via GitHub Actions.
 
 ## Features
 
-- **Dashboard**: Today's arrivals, total billed amount, pending balance summary, and quick click-to-open tables.
-- **Bill Creation & Editing (`Ctrl+N` / `Ctrl+S`)**:
-  - Guest details with live **Customer Autofill** as you type a Name, Phone/Contact, or Company (new guests save automatically).
-  - Auto-incrementing Invoice Numbers (e.g. `037-00813`), Register No, Arrival/Departure dates, Total Persons.
-  - Multi-row Room Charges with Room Type dropdown, HSN/SAC, Check-In/Check-Out Date & Time, automatic Stay Days, Rate, Amount, Extra Bed Qty & Amount, Taxable Amount, CGST, SGST, and Line Total.
-  - Meal Plan dropdown, Notes, auto-calculated totals, and **Indian-format Amount in Words** (e.g. `Rupees Twenty Eight Thousand Three Hundred Fifty Only`).
-  - Multi-mode Payments (`Cash`, `UPI`, `Card`, `Bank`) with automatic Balance Due calculation and `"No Payment Received..."` empty state.
-- **2-Page Booking Voucher PDF (`ReportLab`)**:
-  - **Page 1**: Hotel logo & header, `BOOKING VOUCHER` title, Guest & Invoice details boxes, Room Charges table, Meal Plan & Notes, Totals box, Amount in Words, Guest & Manager signature boxes, and `PAYMENT RECEIPT` table with Balance Due.
-  - **Page 2**: Editable `Terms & Policy` from Settings.
-  - Built-in **PDF Preview**, **Save as PDF**, and native OS **Print**.
-- **Bills History**: Search and filter by guest/invoice/register/date/balance due, **Edit**, **Duplicate**, **Delete** (with confirmation), and export to **Excel (`.xlsx`)** or **CSV**.
-- **Customers Directory**: Search, add, edit, and delete saved customers.
-- **Settings & Safe Storage**:
-  - Hotel profile, logo upload, GSTIN, HSN/SAC (default `9963`), CGST/SGST rates (default `2.5%` each) with GST on/off toggle, Invoice prefix/number, Room Types master, Meal Plans master, editable Terms & Policy, and default check-in/check-out times (`12:00 PM` / `10:00 AM`).
-  - Automatic hidden app-data storage with schema migrations, daily auto-backup (retaining last 10), and manual **Export/Import Backup**.
+- **First-Run Setup Wizard**: Clean initial setup without pre-seeded fake hotel data (optional **Load Sample Data** available in Settings).
+- **Dashboard**:
+  - Today's Arrivals, Today's Check-outs, In-House Guests, This Month Billed / Collected, Pending Balance, and Backup & Integrity Status cards.
+  - 7-Day Revenue bar chart plus clickable Today's Arrivals, Today's Check-outs, and Pending Balances tables.
+- **Bill Creation & Editing (`Ctrl+N` / `Ctrl+S` / `Ctrl+P`)**:
+  - Live **Customer Autofill** by Name, Phone, Company, or GSTIN (with state auto-fill from valid GSTIN + non-blocking phone/email validation warnings).
+  - Status workflow (`Draft`, `Confirmed`, `Checked-in`, `Checked-out`, `Cancelled`) with configurable cancellation-charge tiers and **Cancellation Voucher** PDF.
+  - Auto-incrementing or **Financial-Year (`YYYY-YY/` with 1 April reset)** Invoice Numbers, validated up to 16 chars (`A-Z`, `0-9`, `-`, `/`), skipping numbers already in use.
+  - Room lines with per-line editable CGST/SGST %, optional tariff-slab GST lookup, Extra Bed qty x days x nightly rate (manually overridable), **Add N Rooms**, **Duplicate Row**, **Apply Bill Dates to All Rows**, and `Enter` on the last cell to add a row.
+  - **Additional Services** table (meals, transport, sightseeing, etc.) included in totals and PDF.
+  - Per-bill Discount (% or fixed) and automatic Rupee Round-Off toggle, calculated with `Decimal` (`ROUND_HALF_UP`) + **Indian-format Amount in Words**.
+  - Multi-mode Payments (`Cash`, `UPI`, `Card`, `Bank`), single-payment **Receipt PDF**, and **WhatsApp Share / Payment Reminder** (opens `https://wa.me/...` and reveals the generated PDF in Finder/Explorer).
+- **Unicode & Dual-Layout PDF Output**:
+  - **Classic Layout (default)** matching the traditional Booking Voucher box structure, plus **Modern Layout** option.
+  - Bundled `Noto Sans` (Latin, Devanagari, Gujarati) fonts with OFL license and `₹` currency symbol across UI and PDFs.
+  - **Complex-Script Shaping Note**: ReportLab's core Type 1/TTF layout engine does not natively run full OpenType GSUB/GPOS conjunct shaping for Indic scripts (Devanagari/Gujarati vowel signs and half-forms). When Devanagari or Gujarati characters are detected in text, HotelBilling automatically shapes those runs via Qt HarfBuzz glyph rendering (or offers a Qt `QTextDocument`/`QPdfWriter` PDF fallback in `generate_booking_voucher_qt_pdf`) so names and addresses remain legible without missing glyph boxes.
+  - Repeating table headers across pages, `KeepTogether` totals/signatures/payment blocks, optional **Manager Signature/Stamp** image, optional **UPI QR code**, custom footer text, and **Terms & Policy** (Page 2+) with headings/bullets/`**bold**` markup.
+- **Bills History & Recycle Bin**:
+  - Sortable columns, debounced search, quick period presets (`Today`, `This Week`, `This Month`, `This Financial Year`, `Custom`), Arrival/Check-out date toggle, Status & Balance filters, Quick **Add Payment** dialog, soft delete -> **Recycle Bin** (Restore / Delete Permanently), and multi-sheet **Excel (`.xlsx`)** export (`Hotel Bills`, `Line Items`, `GST Summary`) & CSV export.
+- **Reports & Audit Log**:
+  - Financial/date-range reports covering Revenue Summary, B2B vs B2C GST, GST by Rate Slab, Collections by Mode, Outstanding by Customer, and Daily/Monthly charts + Excel/CSV exports.
+  - Chronological **Audit Log** recording creations, edits, payments, cancellations, deletions, restores, settings changes, and backup imports.
+- **Role-Based PIN Security & Safe Storage**:
+  - Optional PBKDF2-hashed App PIN with **Owner** (full access) and **Staff** roles (Staff cannot delete bills/customers, cancel bills, change settings, or import backups).
+  - Hidden app-data SQLite storage with numbered schema migrations (`v1` -> `v5`), pre-migration backup, daily auto-backup + close-time backup (last 10 retained), optional secondary mirror backup folder, daily `PRAGMA quick_check` integrity verification, missing-DB backup restore prompt, rotating file logs, and single-instance lock.
 
-## Database Locations
+## Database & Log Locations
 
-- **Windows**: `%APPDATA%\HotelBilling\data.db`
-- **macOS (dev)**: `~/Library/Application Support/HotelBilling/data.db`
-- **Daily Backups**: `<app_data_dir>/backups/backup_YYYY-MM-DD.db` (last 10 retained automatically)
+- **Windows Database**: `%APPDATA%\HotelBilling\data.db`
+- **macOS (dev) Database**: `~/Library/Application Support/HotelBilling/data.db`
+- **Auto-Backups**: `<app_data_dir>/backups/` (`backup_YYYY-MM-DD.db`, `close_backup_YYYY-MM-DD.db`, `pre_migration_*.db`, retaining last 10 automatic daily/close backups)
+- **Logs**: `<app_data_dir>/logs/app.log` (rotating up to 5 files x 1 MB)
 
-## Running on macOS
-
-Using a virtual environment (Python 3.11+):
+## Running on macOS / Linux / Windows (from source)
 
 ```bash
 python3.11 -m venv .venv
-source .venv/bin/activate
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 python main.py
 ```
 
-Or if your `python3` environment already has the dependencies installed:
+On macOS if dependencies are already installed in `python3`:
 
 ```bash
 python3 main.py
 ```
 
-## Running Tests
+## Keyboard Shortcuts
+
+| Action | Windows / Linux | macOS |
+|---|---|---|
+| New Bill | `Ctrl+N` | `Cmd+N` or `Ctrl+N` |
+| Save Bill / Settings | `Ctrl+S` | `Cmd+S` or `Ctrl+S` |
+| Print Active Bill | `Ctrl+P` | `Cmd+P` or `Ctrl+P` |
+| Add New Room / Service Row | `Enter` on last cell of last row | `Return` on last cell of last row |
+
+## Running Tests & Linting
 
 ```bash
+pip install -r requirements-dev.txt
 QT_QPA_PLATFORM=offscreen pytest -v
 ```
 
-## Building Windows `HotelBilling.exe`
+## Building Windows Installer & Portable Package
 
-Push to `main` / `master` (or trigger **Build Windows EXE** manually via GitHub Actions `workflow_dispatch`). The workflow runs `pytest`, builds a standalone `--onefile --windowed` `HotelBilling.exe` on `windows-latest` with PyInstaller, and uploads it as the `HotelBilling-Windows-EXE` workflow artifact.
+1. **Automated via GitHub Actions**:
+   - Pushing or running `workflow_dispatch` runs `pytest` on both `windows-latest` and `macos-latest`.
+   - On Windows, PyInstaller builds a `--onedir --windowed` bundle with `assets/icon.ico`, `assets/fonts/`, and `installer/version_info.txt`.
+   - Inno Setup (`installer/HotelBilling.iss`) compiles `HotelBilling-Setup.exe`, alongside `HotelBilling-Portable.zip`.
+   - Pushing a version tag (e.g. `git tag v1.1.0 && git push origin v1.1.0`) automatically publishes a GitHub Release containing both the installer EXE and portable zip.
+2. **Local Windows Build**:
+   ```bat
+   pip install -r requirements-dev.txt
+   pyinstaller --noconfirm --clean --onedir --windowed --name HotelBilling ^
+     --icon assets\icon.ico --version-file installer\version_info.txt ^
+     --add-data "assets;assets" --hidden-import qrcode --hidden-import PIL.Image main.py
+   iscc installer\HotelBilling.iss
+   ```

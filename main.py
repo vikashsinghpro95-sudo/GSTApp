@@ -141,6 +141,20 @@ def main() -> int:
             return 1
 
         try:
+            ok, check_msg = db.run_daily_integrity_check()
+            if not ok:
+                logger.error("Database integrity check failed: %s", check_msg)
+                QtWidgets.QMessageBox.warning(
+                    None,
+                    "Database Integrity Warning",
+                    "The daily database integrity check reported a potential issue:\n\n"
+                    f"{check_msg}\n\n"
+                    "Please check Settings -> Import Backup if you see unexpected errors.",
+                )
+        except Exception as exc:
+            logger.warning("Daily integrity check could not complete: %s", exc)
+
+        try:
             db.perform_daily_backup(keep_last=10)
         except Exception as exc:
             logger.warning("Daily auto-backup failed (continuing startup): %s", exc)
@@ -151,8 +165,18 @@ def main() -> int:
 
             wiz = SetupWizard(db)
             wiz.exec()
+            s = db.get_settings()
 
-        window = MainWindow(db)
+        actor_role = "Owner"
+        if s.get("pin_enabled") and (s.get("owner_pin_hash") or "").strip():
+            from app.ui.widgets import PinLoginDialog
+
+            pin_dlg = PinLoginDialog(db, title="Unlock HotelBilling")
+            if pin_dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted or not pin_dlg.authenticated_role:
+                return 0
+            actor_role = pin_dlg.authenticated_role
+
+        window = MainWindow(db, actor_role=actor_role)
         window.show()
         return app.exec()
     finally:

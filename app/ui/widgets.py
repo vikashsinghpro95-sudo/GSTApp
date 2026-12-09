@@ -205,3 +205,156 @@ def show_error(parent: QtWidgets.QWidget, title: str, message: str) -> None:
 
 def show_info(parent: QtWidgets.QWidget, title: str, message: str) -> None:
     QtWidgets.QMessageBox.information(parent, title, message)
+
+
+class RevenueBarChartWidget(QtWidgets.QWidget):
+    """Lightweight QPainter vertical bar chart for daily/monthly revenue series."""
+
+    def __init__(self, bar_color: str = "#2563EB", parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._bars: list[tuple[str, float]] = []
+        self._bar_color = QtGui.QColor(bar_color)
+        self._prefix = "₹ "
+        self.setMinimumHeight(180)
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
+
+    def set_data(self, bars: list[tuple[str, float]], value_prefix: str = "₹ ") -> None:
+        self._bars = [(str(lbl), max(0.0, float(val))) for lbl, val in bars]
+        self._prefix = value_prefix
+        self.update()
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        super().paintEvent(event)
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+
+        rect = self.rect()
+        painter.fillRect(rect, QtGui.QColor("#FFFFFF"))
+
+        if not self._bars:
+            painter.setPen(QtGui.QColor("#64748B"))
+            painter.drawText(rect, QtCore.Qt.AlignmentFlag.AlignCenter, "No revenue data in selected period.")
+            return
+
+        left_pad = 16
+        right_pad = 16
+        top_pad = 24
+        bottom_pad = 34
+        plot_w = max(40, rect.width() - left_pad - right_pad)
+        plot_h = max(40, rect.height() - top_pad - bottom_pad)
+        baseline_y = top_pad + plot_h
+
+        max_val = max((v for _l, v in self._bars), default=0.0)
+        if max_val <= 0.0:
+            max_val = 1.0
+
+        # Subtle horizontal guide lines
+        grid_pen = QtGui.QPen(QtGui.QColor("#E2E8F0"), 1)
+        painter.setPen(grid_pen)
+        for frac in (0.0, 0.5, 1.0):
+            y = int(top_pad + plot_h * (1.0 - frac))
+            painter.drawLine(left_pad, y, left_pad + plot_w, y)
+
+        count = len(self._bars)
+        slot_w = plot_w / max(1, count)
+        bar_w = max(10.0, min(46.0, slot_w * 0.56))
+
+        label_font = QtGui.QFont(self.font())
+        label_font.setPointSize(9)
+        val_font = QtGui.QFont(self.font())
+        val_font.setPointSize(8)
+        val_font.setBold(True)
+
+        for idx, (label, val) in enumerate(self._bars):
+            cx = left_pad + slot_w * (idx + 0.5)
+            bx = cx - bar_w / 2.0
+            bh = (val / max_val) * plot_h if val > 0 else 2.0
+            by = baseline_y - bh
+
+            bar_rect = QtCore.QRectF(bx, by, bar_w, bh)
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            color = self._bar_color if val > 0 else QtGui.QColor("#CBD5E1")
+            painter.setBrush(color)
+            painter.drawRoundedRect(bar_rect, 4.0, 4.0)
+
+            # Value label above bar
+            if val > 0:
+                painter.setFont(val_font)
+                painter.setPen(QtGui.QColor("#1E293B"))
+                val_txt = f"{int(round(val)):,}" if val >= 100 else f"{val:.0f}"
+                val_rect = QtCore.QRectF(cx - slot_w * 0.5, max(2.0, by - 18.0), slot_w, 16.0)
+                painter.drawText(val_rect, QtCore.Qt.AlignmentFlag.AlignCenter, val_txt)
+
+            # X-axis label
+            painter.setFont(label_font)
+            painter.setPen(QtGui.QColor("#475569"))
+            lbl_rect = QtCore.QRectF(cx - slot_w * 0.5, baseline_y + 6.0, slot_w, 22.0)
+            elided = painter.fontMetrics().elidedText(
+                label, QtCore.Qt.TextElideMode.ElideRight, int(max(24.0, slot_w - 4.0))
+            )
+            painter.drawText(lbl_rect, QtCore.Qt.AlignmentFlag.AlignCenter, elided)
+
+
+class PinLoginDialog(QtWidgets.QDialog):
+    """Modal dialog verifying Owner or Staff PIN before opening or switching roles."""
+
+    def __init__(self, db: Any, title: str = "Unlock HotelBilling", parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.db = db
+        self.authenticated_role: str | None = None
+        self.setWindowTitle(title)
+        self.setMinimumWidth(360)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(10)
+
+        heading = QtWidgets.QLabel("Enter Application PIN", self)
+        heading.setStyleSheet("font-size: 16px; font-weight: 700; color: #0F172A;")
+        hint = QtWidgets.QLabel(
+            "Enter Owner PIN (full access) or Staff PIN (billing access only).",
+            self,
+        )
+        hint.setProperty("mutedLabel", True)
+        hint.setWordWrap(True)
+
+        self.pin_edit = QtWidgets.QLineEdit(self)
+        self.pin_edit.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        self.pin_edit.setPlaceholderText("Enter PIN...")
+        self.pin_edit.returnPressed.connect(self._on_submit)
+
+        self.err_lbl = QtWidgets.QLabel("", self)
+        self.err_lbl.setStyleSheet("color: #B91C1C; font-weight: 600;")
+        self.err_lbl.setVisible(False)
+        self.pin_edit.textChanged.connect(lambda: self.err_lbl.setVisible(False))
+
+        btns = QtWidgets.QHBoxLayout()
+        btns.addStretch(1)
+        cancel_btn = QtWidgets.QPushButton("Cancel", self)
+        cancel_btn.clicked.connect(self.reject)
+        unlock_btn = QtWidgets.QPushButton("Unlock", self)
+        unlock_btn.setProperty("variant", "primary")
+        unlock_btn.clicked.connect(self._on_submit)
+        btns.addWidget(cancel_btn)
+        btns.addWidget(unlock_btn)
+
+        layout.addWidget(heading)
+        layout.addWidget(hint)
+        layout.addWidget(self.pin_edit)
+        layout.addWidget(self.err_lbl)
+        layout.addLayout(btns)
+
+    def _on_submit(self) -> None:
+        pin = self.pin_edit.text().strip()
+        role = self.db.authenticate_pin(pin)
+        if not role:
+            self.err_lbl.setText("Incorrect PIN. Please try again.")
+            self.err_lbl.setVisible(True)
+            self.pin_edit.selectAll()
+            self.pin_edit.setFocus()
+            return
+        self.authenticated_role = role
+        self.accept()

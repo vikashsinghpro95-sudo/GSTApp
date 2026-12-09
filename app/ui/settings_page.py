@@ -8,7 +8,7 @@ from typing import Any
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from app.db import Database, InvalidBackupError
+from app.db import Database, InvalidBackupError, hash_pin
 from app.ui.widgets import (
     NoWheelComboBox,
     NoWheelDoubleSpinBox,
@@ -18,7 +18,7 @@ from app.ui.widgets import (
     show_error,
     show_info,
 )
-from app.utils import format_invoice_number, parse_time_12h
+from app.utils import format_invoice_number, get_financial_year_label, parse_time_12h
 
 
 class SettingsPage(QtWidgets.QWidget):
@@ -34,8 +34,17 @@ class SettingsPage(QtWidgets.QWidget):
         self._logo_filename: str = ""
         self._signature_data: bytes | None = None
         self._signature_filename: str = ""
+        self._actor_role: str = "Owner"
+        self._has_owner_pin = False
+        self._has_staff_pin = False
         self._build_ui()
         self.refresh()
+
+    def set_actor_role(self, role: str) -> None:
+        self._actor_role = role or "Owner"
+        is_owner = self._actor_role == "Owner"
+        for w in (self.save_btn, self.wizard_btn, self.sample_btn, self.import_btn):
+            w.setEnabled(is_owner)
 
     def _build_ui(self) -> None:
         outer = QtWidgets.QVBoxLayout(self)
@@ -62,17 +71,17 @@ class SettingsPage(QtWidgets.QWidget):
         top_layout.addLayout(title_box)
         top_layout.addStretch(1)
 
-        wizard_btn = QtWidgets.QPushButton("Setup Wizard...", self)
-        wizard_btn.clicked.connect(self._on_open_wizard)
-        sample_btn = QtWidgets.QPushButton("Load Sample Data", self)
-        sample_btn.clicked.connect(self._on_load_sample_data)
+        self.wizard_btn = QtWidgets.QPushButton("Setup Wizard...", self)
+        self.wizard_btn.clicked.connect(self._on_open_wizard)
+        self.sample_btn = QtWidgets.QPushButton("Load Sample Data", self)
+        self.sample_btn.clicked.connect(self._on_load_sample_data)
 
         self.save_btn = QtWidgets.QPushButton("Save Settings", self)
         self.save_btn.setProperty("variant", "primary")
         self.save_btn.setMinimumWidth(140)
         self.save_btn.clicked.connect(self._on_save)
-        top_layout.addWidget(wizard_btn)
-        top_layout.addWidget(sample_btn)
+        top_layout.addWidget(self.wizard_btn)
+        top_layout.addWidget(self.sample_btn)
         top_layout.addWidget(self.save_btn)
         outer.addWidget(top_bar)
 
@@ -191,6 +200,11 @@ class SettingsPage(QtWidgets.QWidget):
         self.extra_bed_rate_spin.setPrefix("₹ ")
 
         self.round_off_chk = QtWidgets.QCheckBox("Auto Round-Off Grand Total to Nearest Rupee", self)
+        self.fy_numbering_chk = QtWidgets.QCheckBox(
+            "Financial-Year Invoice Numbering (prefix e.g. 2026-27/ and auto-reset every 1 April)",
+            self,
+        )
+        self.fy_numbering_chk.toggled.connect(self._update_invoice_preview)
 
         tax_grid.addWidget(QtWidgets.QLabel("Hotel GSTIN"), 0, 0)
         tax_grid.addWidget(self.gstin_edit, 0, 1)
@@ -220,6 +234,7 @@ class SettingsPage(QtWidgets.QWidget):
         tax_grid.addWidget(QtWidgets.QLabel("Extra Bed Rate / Night"), 4, 0)
         tax_grid.addWidget(self.extra_bed_rate_spin, 4, 1)
         tax_grid.addWidget(self.round_off_chk, 4, 2, 1, 4)
+        tax_grid.addWidget(self.fy_numbering_chk, 5, 0, 1, 6)
 
         tax_card.main_layout.addLayout(tax_grid)
         layout.addWidget(tax_card)
@@ -396,29 +411,72 @@ class SettingsPage(QtWidgets.QWidget):
         terms_card.main_layout.addWidget(self.terms_edit)
         layout.addWidget(terms_card)
 
-        # 5. Database Storage & Backups
+        # 6. Security & Role-Based App PIN
+        security_card = SectionCard("Security & Access PIN (Owner / Staff Roles)", content)
+        self.pin_enabled_chk = QtWidgets.QCheckBox(
+            "Require PIN lock on startup (Staff cannot delete bills/customers, cancel bills, edit settings, or import backups)",
+            self,
+        )
+        security_card.main_layout.addWidget(self.pin_enabled_chk)
+
+        pin_form = QtWidgets.QFormLayout()
+        pin_form.setSpacing(8)
+        self.owner_pin_edit = QtWidgets.QLineEdit(self)
+        self.owner_pin_edit.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        self.owner_pin_edit.setPlaceholderText("Set/change Owner PIN (4-12 digits or text)")
+        self.staff_pin_edit = QtWidgets.QLineEdit(self)
+        self.staff_pin_edit.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        self.staff_pin_edit.setPlaceholderText("Optional Staff PIN (leave blank to keep/unset)")
+        self.pin_status_lbl = QtWidgets.QLabel("", self)
+        self.pin_status_lbl.setProperty("mutedLabel", True)
+        pin_form.addRow("Owner PIN", self.owner_pin_edit)
+        pin_form.addRow("Staff PIN (Optional)", self.staff_pin_edit)
+        security_card.main_layout.addLayout(pin_form)
+        security_card.main_layout.addWidget(self.pin_status_lbl)
+        layout.addWidget(security_card)
+
+        # 7. Database Storage & Backups
         backup_card = SectionCard("Database Storage & Backups", content)
         self.db_info_lbl = QtWidgets.QLabel("", self)
         self.db_info_lbl.setWordWrap(True)
         self.db_info_lbl.setProperty("mutedLabel", True)
         backup_card.main_layout.addWidget(self.db_info_lbl)
 
+        sec_row = QtWidgets.QHBoxLayout()
+        sec_row.setSpacing(8)
+        self.secondary_backup_edit = QtWidgets.QLineEdit(self)
+        self.secondary_backup_edit.setPlaceholderText(
+            "Optional mirror backup folder (e.g. OneDrive, Google Drive, or USB drive)"
+        )
+        browse_sec_btn = QtWidgets.QPushButton("Browse...", self)
+        browse_sec_btn.clicked.connect(self._on_browse_secondary_backup)
+        clear_sec_btn = QtWidgets.QPushButton("Clear", self)
+        clear_sec_btn.clicked.connect(self.secondary_backup_edit.clear)
+        sec_row.addWidget(QtWidgets.QLabel("Secondary Backup Folder:", self))
+        sec_row.addWidget(self.secondary_backup_edit, 1)
+        sec_row.addWidget(browse_sec_btn)
+        sec_row.addWidget(clear_sec_btn)
+        backup_card.main_layout.addLayout(sec_row)
+
         backup_btns = QtWidgets.QHBoxLayout()
         export_btn = QtWidgets.QPushButton("Export Backup (.db)...", self)
         export_btn.clicked.connect(self._on_export_backup)
-        import_btn = QtWidgets.QPushButton("Import Backup (.db)...", self)
-        import_btn.setProperty("variant", "danger")
-        import_btn.clicked.connect(self._on_import_backup)
+        self.import_btn = QtWidgets.QPushButton("Import Backup (.db)...", self)
+        self.import_btn.setProperty("variant", "danger")
+        self.import_btn.clicked.connect(self._on_import_backup)
         now_btn = QtWidgets.QPushButton("Create Backup Now", self)
         now_btn.clicked.connect(self._on_backup_now)
+        integrity_btn = QtWidgets.QPushButton("Run Integrity Check", self)
+        integrity_btn.clicked.connect(self._on_run_integrity_check)
         open_dir_btn = QtWidgets.QPushButton("Open Backups Folder", self)
         open_dir_btn.clicked.connect(
             lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(self.db.backups_dir)))
         )
 
         backup_btns.addWidget(export_btn)
-        backup_btns.addWidget(import_btn)
+        backup_btns.addWidget(self.import_btn)
         backup_btns.addWidget(now_btn)
+        backup_btns.addWidget(integrity_btn)
         backup_btns.addWidget(open_dir_btn)
         backup_btns.addStretch(1)
         backup_card.main_layout.addLayout(backup_btns)
@@ -432,8 +490,11 @@ class SettingsPage(QtWidgets.QWidget):
         self.sgst_spin.setEnabled(checked)
 
     def _update_invoice_preview(self) -> None:
+        prefix = self.prefix_edit.text()
+        if self.fy_numbering_chk.isChecked():
+            prefix = get_financial_year_label()
         preview = format_invoice_number(
-            self.prefix_edit.text(),
+            prefix,
             self.next_num_spin.value(),
             self.padding_spin.value(),
         )
@@ -629,7 +690,18 @@ class SettingsPage(QtWidgets.QWidget):
         self.prefix_edit.setText(s.get("invoice_prefix", "037-"))
         self.next_num_spin.setValue(int(s.get("next_invoice_number", 1)))
         self.padding_spin.setValue(int(s.get("invoice_padding", 5)))
+        self.fy_numbering_chk.setChecked(bool(s.get("fy_numbering_enabled", 0)))
         self._update_invoice_preview()
+
+        self._has_owner_pin = bool(str(s.get("owner_pin_hash", "") or "").strip())
+        self._has_staff_pin = bool(str(s.get("staff_pin_hash", "") or "").strip())
+        self.pin_enabled_chk.setChecked(bool(s.get("pin_enabled", 0)))
+        self.owner_pin_edit.clear()
+        self.staff_pin_edit.clear()
+        o_txt = "Configured" if self._has_owner_pin else "Not set"
+        st_txt = "Configured" if self._has_staff_pin else "Not set"
+        self.pin_status_lbl.setText(f"PIN Status — Owner PIN: {o_txt}  |  Staff PIN: {st_txt}")
+        self.secondary_backup_edit.setText(s.get("secondary_backup_dir", ""))
 
         ci_h, ci_m = parse_time_12h(s.get("default_checkin_time", "12:00 PM"))
         co_h, co_m = parse_time_12h(s.get("default_checkout_time", "10:00 AM"))
@@ -680,15 +752,62 @@ class SettingsPage(QtWidgets.QWidget):
         self._refresh_backup_info()
 
     def _refresh_backup_info(self) -> None:
+        s = self.db.get_settings()
         backups = self.db.list_backups()
         latest = backups[0].name if backups else "None yet"
+        integ_date = s.get("last_integrity_check") or "Never"
+        integ_status = s.get("last_integrity_status") or "Not checked"
         self.db_info_lbl.setText(
             f"Database File: {self.db.db_path}\n"
-            f"Auto-Backups Folder: {self.db.backups_dir}  |  Stored Backups: {len(backups)} (Latest: {latest})"
+            f"Auto-Backups Folder: {self.db.backups_dir}  |  Stored Backups: {len(backups)} (Latest: {latest})\n"
+            f"Daily Integrity Check: {integ_status.upper()} (Last checked: {integ_date})"
         )
 
+    def _on_browse_secondary_backup(self) -> None:
+        folder = QtWidgets.QFileDialog.getExistingDirectory(
+            self,
+            "Select Secondary Backup Folder",
+            self.secondary_backup_edit.text().strip() or str(Path.home()),
+        )
+        if folder:
+            self.secondary_backup_edit.setText(folder)
+
+    def _on_run_integrity_check(self) -> None:
+        ok, msg = self.db.run_daily_integrity_check()
+        self._refresh_backup_info()
+        if ok:
+            show_info(self, "Database Integrity Check", f"PRAGMA quick_check passed:\n{msg}")
+        else:
+            show_error(
+                self,
+                "Database Integrity Warning",
+                f"Database integrity check returned an issue:\n{msg}\n\n"
+                "Please export/restore a clean backup immediately.",
+            )
+
     def _on_save(self) -> None:
+        if self._actor_role != "Owner":
+            show_error(self, "Permission Denied", "Only Owner PIN can modify Settings.")
+            return
         hotel_name = self.hotel_name_edit.text().strip()
+        new_owner_pin = self.owner_pin_edit.text().strip()
+        new_staff_pin = self.staff_pin_edit.text().strip()
+        if self.pin_enabled_chk.isChecked() and not (new_owner_pin or self._has_owner_pin):
+            show_error(
+                self,
+                "Owner PIN Required",
+                "Please enter an Owner PIN before enabling PIN protection.",
+            )
+            self.owner_pin_edit.setFocus()
+            return
+        if new_owner_pin and new_staff_pin and new_owner_pin == new_staff_pin:
+            show_error(
+                self,
+                "PIN Conflict",
+                "Owner PIN and Staff PIN must be different so roles remain distinct.",
+            )
+            self.staff_pin_edit.setFocus()
+            return
 
         slabs_out: list[dict[str, float]] = []
         for r in range(self.slabs_table.rowCount()):
@@ -749,7 +868,18 @@ class SettingsPage(QtWidgets.QWidget):
             "use_tariff_slabs": 1 if self.use_slabs_chk.isChecked() else 0,
             "gst_slabs": slabs_out,
             "cancellation_tiers": tiers_out,
+            "fy_numbering_enabled": 1 if self.fy_numbering_chk.isChecked() else 0,
+            "secondary_backup_dir": self.secondary_backup_edit.text().strip(),
+            "pin_enabled": 1 if self.pin_enabled_chk.isChecked() else 0,
         }
+        if self.fy_numbering_chk.isChecked():
+            fy_prefix = get_financial_year_label()
+            settings_payload["fy_current_label"] = fy_prefix
+            settings_payload["invoice_prefix"] = fy_prefix
+        if new_owner_pin:
+            settings_payload["owner_pin_hash"] = hash_pin(new_owner_pin)
+        if new_staff_pin:
+            settings_payload["staff_pin_hash"] = hash_pin(new_staff_pin)
 
         room_types: list[dict[str, Any]] = []
         for r in range(self.room_types_table.rowCount()):
@@ -769,9 +899,10 @@ class SettingsPage(QtWidgets.QWidget):
             if item and item.text().strip():
                 meal_plans.append(item.text().strip())
 
-        self.db.save_settings(settings_payload)
+        self.db.save_settings(settings_payload, actor_role=self._actor_role)
         self.db.replace_room_types(room_types)
         self.db.replace_meal_plans(meal_plans)
+        self.refresh()
         self.settings_saved.emit()
         show_info(self, "Settings Saved", "Hotel settings, room types, and meal plans have been updated.")
 
@@ -798,6 +929,9 @@ class SettingsPage(QtWidgets.QWidget):
         show_info(self, "Backup Exported", f"Database backup exported successfully to:\n{dest}")
 
     def _on_import_backup(self) -> None:
+        if self._actor_role != "Owner":
+            show_error(self, "Permission Denied", "Only Owner PIN can import database backups.")
+            return
         src, _ = QtWidgets.QFileDialog.getOpenFileName(
             self,
             "Import Database Backup",

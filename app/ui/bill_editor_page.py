@@ -106,9 +106,19 @@ class BillEditorPage(QtWidgets.QWidget):
         self._sgst_rate: float = 2.5
         self._cancellation_charge: float = 0.0
         self._cancellation_note: str = ""
+        self._actor_role: str = "Owner"
 
         self._build_ui()
         self.load_new_bill()
+
+    def set_actor_role(self, role: str) -> None:
+        self._actor_role = role or "Owner"
+        model = self.status_combo.model()
+        idx = self.status_combo.findText("Cancelled")
+        if idx >= 0 and isinstance(model, QtGui.QStandardItemModel):
+            item = model.item(idx)
+            if item is not None:
+                item.setEnabled(self._actor_role == "Owner")
 
     def is_dirty(self) -> bool:
         return self._dirty
@@ -897,6 +907,12 @@ class BillEditorPage(QtWidgets.QWidget):
 
     def _on_status_changed(self, new_status: str) -> None:
         if self._loading:
+            return
+        if new_status == "Cancelled" and self._actor_role != "Owner":
+            show_error(self, "Permission Denied", "Only Owner PIN can cancel bills.")
+            self.status_combo.blockSignals(True)
+            self.status_combo.setCurrentText("Confirmed")
+            self.status_combo.blockSignals(False)
             return
         self._update_cancellation_display()
         self._mark_dirty()
@@ -1694,6 +1710,9 @@ class BillEditorPage(QtWidgets.QWidget):
 
     def save_bill(self) -> int | None:
         payload = self.build_bill_payload()
+        if payload.get("status") == "Cancelled" and self._actor_role != "Owner":
+            show_error(self, "Permission Denied", "Only Owner PIN can save or set a bill to Cancelled.")
+            return None
         if not payload["guest_name"]:
             show_error(self, "Missing Guest Name", "Please enter the Guest Name before saving.")
             self.guest_name_edit.setFocus()
@@ -1706,7 +1725,7 @@ class BillEditorPage(QtWidgets.QWidget):
             return None
 
         try:
-            saved_id = self.db.save_bill(payload, bill_id=self._bill_id)
+            saved_id = self.db.save_bill(payload, bill_id=self._bill_id, actor_role=self._actor_role)
         except DuplicateInvoiceError as exc:
             show_error(self, "Duplicate Invoice Number", str(exc))
             self.invoice_no_edit.setFocus()

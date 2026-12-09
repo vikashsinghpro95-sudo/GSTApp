@@ -338,8 +338,13 @@ def get_financial_year_label(target_date: date | None = None) -> str:
     return f"{start_year}-{end_short}/"
 
 
-def get_financial_year_range(start_year: int) -> tuple[str, str]:
+def get_financial_year_range(ref: date | int | None = None) -> tuple[str, str]:
     """Return (YYYY-04-01, YYYY+1-03-31) ISO bounds for an Indian Financial Year."""
+    if isinstance(ref, int) and not isinstance(ref, bool):
+        start_year = ref
+    else:
+        d = ref if isinstance(ref, date) else date.today()
+        start_year = d.year if d.month >= 4 else d.year - 1
     return (f"{start_year}-04-01", f"{start_year + 1}-03-31")
 
 

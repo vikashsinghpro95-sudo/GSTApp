@@ -2,39 +2,51 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from app.db import Database
+from app.ui.audit_page import AuditLogPage
 from app.ui.bill_editor_page import BillEditorPage
 from app.ui.bills_list_page import BillsListPage
 from app.ui.customers_page import CustomersPage
 from app.ui.dashboard_page import DashboardPage
+from app.ui.reports_page import ReportsPage
 from app.ui.settings_page import SettingsPage
-from app.ui.widgets import confirm_action
+from app.ui.widgets import PinLoginDialog, confirm_action
 
 
 class MainWindow(QtWidgets.QMainWindow):
-    """Primary desktop window hosting Dashboard, Bill Editor, Bills List, Customers, and Settings."""
+    """Primary desktop window hosting Dashboard, Bill Editor, Bills List, Customers, Reports, Audit Log, and Settings."""
 
     PAGE_DASHBOARD = 0
     PAGE_BILL_EDITOR = 1
     PAGE_BILLS_LIST = 2
     PAGE_CUSTOMERS = 3
-    PAGE_SETTINGS = 4
+    PAGE_REPORTS = 4
+    PAGE_AUDIT = 5
+    PAGE_SETTINGS = 6
 
-    def __init__(self, db: Database, parent: QtWidgets.QWidget | None = None) -> None:
+    def __init__(
+        self,
+        db: Database,
+        actor_role: str = "Owner",
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.db = db
+        self.actor_role = actor_role or "Owner"
         self.setWindowTitle("Hotel Billing Software")
-        self.resize(1320, 820)
-        self.setMinimumSize(1020, 660)
+        self.resize(1340, 840)
+        self.setMinimumSize(1040, 680)
 
         self._nav_buttons: dict[int, QtWidgets.QPushButton] = {}
         self._build_ui()
         self._bind_shortcuts()
         self._refresh_branding()
+        self.set_actor_role(self.actor_role)
         self._switch_page(self.PAGE_DASHBOARD)
 
     def _build_ui(self) -> None:
@@ -69,6 +81,8 @@ class MainWindow(QtWidgets.QMainWindow):
             (self.PAGE_BILL_EDITOR, "Bill Creation / Edit"),
             (self.PAGE_BILLS_LIST, "Bills History"),
             (self.PAGE_CUSTOMERS, "Customers"),
+            (self.PAGE_REPORTS, "Reports & GST"),
+            (self.PAGE_AUDIT, "Audit Log"),
             (self.PAGE_SETTINGS, "Settings"),
         ]
         for idx, label in nav_items:
@@ -81,6 +95,17 @@ class MainWindow(QtWidgets.QMainWindow):
             self._nav_buttons[idx] = btn
 
         sb_layout.addStretch(1)
+
+        self.role_lbl = QtWidgets.QLabel("Active Role: Owner", sidebar)
+        self.role_lbl.setStyleSheet(
+            "color: #E2E8F0; font-size: 11px; font-weight: 600; background: #1E293B; "
+            "border-radius: 6px; padding: 6px 10px;"
+        )
+        sb_layout.addWidget(self.role_lbl)
+
+        self.switch_user_btn = QtWidgets.QPushButton("Switch User / Lock", sidebar)
+        self.switch_user_btn.clicked.connect(self._on_switch_user)
+        sb_layout.addWidget(self.switch_user_btn)
 
         shortcut_hint = QtWidgets.QLabel(
             "Shortcuts:\nCtrl+N  New Bill\nCtrl+S  Save Bill\nCtrl+P  Print Bill", sidebar
@@ -97,12 +122,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.bill_editor_page = BillEditorPage(self.db, self.stack)
         self.bills_list_page = BillsListPage(self.db, self.stack)
         self.customers_page = CustomersPage(self.db, self.stack)
+        self.reports_page = ReportsPage(self.db, self.stack)
+        self.audit_page = AuditLogPage(self.db, self.stack)
         self.settings_page = SettingsPage(self.db, self.stack)
 
         self.stack.addWidget(self.dashboard_page)
         self.stack.addWidget(self.bill_editor_page)
         self.stack.addWidget(self.bills_list_page)
         self.stack.addWidget(self.customers_page)
+        self.stack.addWidget(self.reports_page)
+        self.stack.addWidget(self.audit_page)
         self.stack.addWidget(self.settings_page)
         root.addWidget(self.stack, 1)
 
@@ -194,8 +223,29 @@ class MainWindow(QtWidgets.QMainWindow):
             self.bills_list_page.refresh()
         elif idx == self.PAGE_CUSTOMERS:
             self.customers_page.refresh()
+        elif idx == self.PAGE_REPORTS:
+            self.reports_page.refresh()
+        elif idx == self.PAGE_AUDIT:
+            self.audit_page.refresh()
         elif idx == self.PAGE_SETTINGS:
             self.settings_page.refresh()
+
+    def set_actor_role(self, role: str) -> None:
+        self.actor_role = role or "Owner"
+        self.bill_editor_page.set_actor_role(self.actor_role)
+        self.bills_list_page.set_actor_role(self.actor_role)
+        self.customers_page.set_actor_role(self.actor_role)
+        self.settings_page.set_actor_role(self.actor_role)
+        self.role_lbl.setText(f"Active Role: {self.actor_role}")
+        s = self.db.get_settings()
+        pin_ready = bool(str(s.get("owner_pin_hash", "") or "").strip())
+        self.switch_user_btn.setVisible(bool(s.get("pin_enabled")) and pin_ready)
+
+    def _on_switch_user(self) -> None:
+        dlg = PinLoginDialog(self.db, title="Switch User / Unlock", parent=self)
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted and dlg.authenticated_role:
+            self.set_actor_role(dlg.authenticated_role)
+            self.statusBar().showMessage(f"Switched active role to {self.actor_role}.", 4000)
 
     def open_new_bill(self) -> None:
         if not self._confirm_discard_if_needed():
@@ -236,6 +286,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_settings_saved(self) -> None:
         self._refresh_branding()
         self.bill_editor_page.refresh_masters()
+        self.set_actor_role(self.actor_role)
         self.statusBar().showMessage("Settings saved.", 4000)
 
     def _on_database_restored(self) -> None:
@@ -244,10 +295,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dashboard_page.refresh()
         self.bills_list_page.refresh()
         self.customers_page.refresh()
+        self.reports_page.refresh()
+        self.audit_page.refresh()
+        self.set_actor_role(self.actor_role)
         self.statusBar().showMessage("Database backup imported and reloaded.", 5000)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         if not self._confirm_discard_if_needed():
             event.ignore()
             return
+        try:
+            self.db.perform_close_backup(keep_last=10)
+        except Exception as exc:
+            logging.getLogger("HotelBilling").warning("Backup on close failed: %s", exc)
         event.accept()

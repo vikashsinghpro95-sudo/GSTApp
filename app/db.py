@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import hmac
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -19,10 +22,13 @@ from app.utils import (
     calculate_room_line,
     calculate_service_line,
     format_invoice_number,
+    get_financial_year_label,
     round_money,
     validate_invoice_no,
 )
 
+
+SCHEMA_VERSION = 5
 
 DEFAULT_TERMS_POLICY = """1. Standard Check-In time is 12:00 PM and Check-Out time is 10:00 AM.
 2. Early check-in and late check-out are subject to room availability and additional charges may apply.
@@ -59,6 +65,34 @@ class InvalidBackupError(ValueError):
 
 def _now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def hash_pin(pin: str, salt: bytes | None = None) -> str:
+    """Hash a numeric/text PIN using PBKDF2-HMAC-SHA256 with random salt."""
+    raw_pin = (pin or "").strip()
+    if not raw_pin:
+        return ""
+    salt_bytes = salt if salt is not None else os.urandom(16)
+    iterations = 120_000
+    dk = hashlib.pbkdf2_hmac("sha256", raw_pin.encode("utf-8"), salt_bytes, iterations)
+    return f"pbkdf2_sha256${iterations}${salt_bytes.hex()}${dk.hex()}"
+
+
+def verify_pin(pin: str, stored_hash: str) -> bool:
+    """Constant-time verification of a PIN against stored PBKDF2 hash."""
+    if not pin or not stored_hash:
+        return False
+    try:
+        algo, iter_str, salt_hex, hash_hex = stored_hash.split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        iterations = int(iter_str)
+        dk = hashlib.pbkdf2_hmac(
+            "sha256", pin.strip().encode("utf-8"), bytes.fromhex(salt_hex), iterations
+        )
+        return hmac.compare_digest(dk.hex(), hash_hex)
+    except Exception:
+        return False
 
 
 def find_latest_backup(backups_dir: Path | None = None) -> Path | None:
@@ -104,7 +138,7 @@ class Database:
             conn.close()
 
     def initialize(self) -> None:
-        """Create schema if needed and run pending migrations."""
+        """Create schema if needed, back up pre-migration DB, and run pending migrations."""
         with self.connect() as conn:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute(
@@ -121,9 +155,21 @@ class Database:
                 (2, self._migrate_v2),
                 (3, self._migrate_v3),
                 (4, self._migrate_v4),
+                (5, self._migrate_v5),
             ]
-            for version, fn in migrations:
-                if version > current:
+            pending = [(v, fn) for v, fn in migrations if v > current]
+
+        if pending and current > 0 and self.db_path.exists():
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            pre_mig_path = self.backups_dir / f"pre_migrate_v{current}_{stamp}.db"
+            try:
+                self._backup_to_path(pre_mig_path)
+            except Exception:
+                pass
+
+        if pending:
+            with self.connect() as conn:
+                for version, fn in pending:
                     fn(conn)
                     conn.execute(
                         "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
@@ -374,8 +420,40 @@ class Database:
             """
         )
 
+    def _migrate_v5(self, conn: sqlite3.Connection) -> None:
+        """Add audit_logs table, app PIN security, FY numbering, secondary backup, and integrity tracking."""
+        s_cols = {row["name"] for row in conn.execute("PRAGMA table_info(settings)").fetchall()}
+        s_adds = [
+            ("pin_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("owner_pin_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("staff_pin_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("secondary_backup_dir", "TEXT NOT NULL DEFAULT ''"),
+            ("fy_numbering_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("fy_current_label", "TEXT NOT NULL DEFAULT ''"),
+            ("last_integrity_check", "TEXT NOT NULL DEFAULT ''"),
+            ("last_integrity_status", "TEXT NOT NULL DEFAULT ''"),
+        ]
+        for col_name, col_def in s_adds:
+            if col_name not in s_cols:
+                conn.execute(f"ALTER TABLE settings ADD COLUMN {col_name} {col_def}")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                actor_role TEXT NOT NULL DEFAULT 'Owner',
+                action TEXT NOT NULL,
+                entity_type TEXT NOT NULL DEFAULT '',
+                entity_id TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_logs(timestamp)")
+
     # ------------------------------------------------------------------
-    # Backups (Daily Auto-backup + Export / Import)
+    # Backups (Daily, Close, Secondary Mirror, Export/Import, Integrity Check)
     # ------------------------------------------------------------------
     def _backup_to_path(self, dest_path: Path) -> Path:
         dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -388,8 +466,20 @@ class Database:
         temp_dest.replace(dest_path)
         return dest_path
 
+    def _mirror_to_secondary(self, backup_file: Path) -> None:
+        s = self.get_settings()
+        sec_dir_str = str(s.get("secondary_backup_dir", "")).strip()
+        if not sec_dir_str:
+            return
+        try:
+            sec_dir = Path(sec_dir_str)
+            sec_dir.mkdir(parents=True, exist_ok=True)
+            self._backup_to_path(sec_dir / backup_file.name)
+        except Exception:
+            pass
+
     def perform_daily_backup(self, today: date | None = None, keep_last: int = 10) -> Path | None:
-        """Create today's backup if missing and retain only the newest `keep_last` daily backups."""
+        """Create today's backup if missing, mirror to secondary dir, and retain newest `keep_last`."""
         self.backups_dir.mkdir(parents=True, exist_ok=True)
         target_date = today or date.today()
         daily_name = f"backup_{target_date.strftime('%Y-%m-%d')}.db"
@@ -398,6 +488,7 @@ class Database:
         created: Path | None = None
         if not daily_path.exists():
             created = self._backup_to_path(daily_path)
+            self._mirror_to_secondary(created)
 
         backups = sorted(
             [p for p in self.backups_dir.glob("backup_*.db") if p.is_file()],
@@ -410,6 +501,87 @@ class Database:
             except OSError:
                 pass
         return created
+
+    def perform_close_backup(self, keep_last: int = 10) -> Path | None:
+        """Create a snapshot when the app closes (overwrite latest_close.db + keep daily backups)."""
+        self.backups_dir.mkdir(parents=True, exist_ok=True)
+        close_path = self.backups_dir / "latest_on_close.db"
+        created = self._backup_to_path(close_path)
+        self._mirror_to_secondary(created)
+        self.perform_daily_backup(keep_last=keep_last)
+        return created
+
+    def run_daily_integrity_check(self, today: date | None = None) -> tuple[bool, str]:
+        """Run PRAGMA quick_check once per day and persist result in settings."""
+        today_str = (today or date.today()).strftime("%Y-%m-%d")
+        with self.connect() as conn:
+            s_row = conn.execute(
+                "SELECT last_integrity_check, last_integrity_status FROM settings WHERE id = 1"
+            ).fetchone()
+            if s_row and s_row["last_integrity_check"] == today_str and s_row["last_integrity_status"]:
+                status = str(s_row["last_integrity_status"])
+                return (status == "ok", status)
+
+            res = conn.execute("PRAGMA quick_check;").fetchone()
+            status = str(res[0]) if res else "unknown error"
+            conn.execute(
+                "UPDATE settings SET last_integrity_check = ?, last_integrity_status = ? WHERE id = 1",
+                (today_str, status),
+            )
+            return (status == "ok", status)
+
+    def authenticate_pin(self, pin: str) -> str | None:
+        """Verify entered PIN against Owner or Staff hash. Returns 'Owner', 'Staff', or None."""
+        s = self.get_settings()
+        if not s.get("pin_enabled"):
+            return "Owner"
+        if verify_pin(pin, str(s.get("owner_pin_hash", ""))):
+            return "Owner"
+        if verify_pin(pin, str(s.get("staff_pin_hash", ""))):
+            return "Staff"
+        return None
+
+    def _write_audit(
+        self,
+        conn: sqlite3.Connection,
+        actor_role: str,
+        action: str,
+        entity_type: str,
+        entity_id: Any,
+        summary: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO audit_logs (timestamp, actor_role, action, entity_type, entity_id, summary)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (_now_iso(), actor_role or "Owner", action, entity_type, str(entity_id or ""), summary),
+        )
+
+    def log_audit(
+        self,
+        actor_role: str,
+        action: str,
+        entity_type: str = "",
+        entity_id: Any = "",
+        summary: str = "",
+    ) -> None:
+        with self.connect() as conn:
+            self._write_audit(conn, actor_role, action, entity_type, entity_id, summary)
+
+    def list_audit_logs(self, limit: int = 300, action_filter: str = "all") -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            if action_filter and action_filter != "all":
+                rows = conn.execute(
+                    "SELECT * FROM audit_logs WHERE action = ? ORDER BY id DESC LIMIT ?",
+                    (action_filter, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            return [dict(r) for r in rows]
 
     def list_backups(self) -> list[Path]:
         """Return backup files sorted newest first."""
@@ -470,6 +642,7 @@ class Database:
 
         temp_db.replace(self.db_path)
         self.initialize()
+        self.log_audit("Owner", "import_backup", "database", src.name, f"Imported backup from {src.name}")
 
     # ------------------------------------------------------------------
     # Settings, Room Types, Meal Plans, Sample Data
@@ -490,7 +663,7 @@ class Database:
                 data["cancellation_tiers"] = list(DEFAULT_CANCELLATION_TIERS)
             return data
 
-    def save_settings(self, data: dict[str, Any]) -> None:
+    def save_settings(self, data: dict[str, Any], actor_role: str = "Owner") -> None:
         now = _now_iso()
         pdf_layout = str(data.get("pdf_layout", "classic")).strip().lower()
         if pdf_layout not in ("classic", "modern"):
@@ -508,6 +681,26 @@ class Database:
             tiers_json = str(data.get("cancellation_tiers_json") or json.dumps(DEFAULT_CANCELLATION_TIERS))
 
         with self.connect() as conn:
+            cur_row = dict(conn.execute("SELECT * FROM settings WHERE id = 1").fetchone() or {})
+            owner_hash = str(cur_row.get("owner_pin_hash", ""))
+            staff_hash = str(cur_row.get("staff_pin_hash", ""))
+            if "owner_pin_plain" in data and str(data["owner_pin_plain"]).strip():
+                owner_hash = hash_pin(str(data["owner_pin_plain"]))
+            elif "owner_pin_hash" in data:
+                owner_hash = str(data["owner_pin_hash"])
+            if "staff_pin_plain" in data:
+                raw_staff = str(data["staff_pin_plain"]).strip()
+                staff_hash = hash_pin(raw_staff) if raw_staff else ""
+            elif "staff_pin_hash" in data:
+                staff_hash = str(data["staff_pin_hash"])
+
+            fy_enabled = 1 if data.get("fy_numbering_enabled", cur_row.get("fy_numbering_enabled", 0)) else 0
+            fy_label = str(data.get("fy_current_label", cur_row.get("fy_current_label", "")) or "")
+            inv_prefix = str(data.get("invoice_prefix", ""))
+            if fy_enabled and not fy_label:
+                fy_label = get_financial_year_label()
+                inv_prefix = fy_label
+
             conn.execute(
                 """
                 UPDATE settings SET
@@ -541,6 +734,12 @@ class Database:
                     round_off_enabled = ?,
                     gst_slabs_json = ?,
                     cancellation_tiers_json = ?,
+                    pin_enabled = ?,
+                    owner_pin_hash = ?,
+                    staff_pin_hash = ?,
+                    secondary_backup_dir = ?,
+                    fy_numbering_enabled = ?,
+                    fy_current_label = ?,
                     updated_at = ?
                 WHERE id = 1
                 """,
@@ -557,7 +756,7 @@ class Database:
                     1 if data.get("gst_enabled", True) else 0,
                     float(data.get("cgst_rate", 2.5)),
                     float(data.get("sgst_rate", 2.5)),
-                    str(data.get("invoice_prefix", "")),
+                    inv_prefix,
                     max(1, int(data.get("next_invoice_number", 1))),
                     max(1, int(data.get("invoice_padding", 5))),
                     str(data.get("default_checkin_time", "12:00 PM")).strip() or "12:00 PM",
@@ -575,9 +774,16 @@ class Database:
                     1 if data.get("round_off_enabled", 0) else 0,
                     gst_slabs_json,
                     tiers_json,
+                    1 if data.get("pin_enabled", cur_row.get("pin_enabled", 0)) else 0,
+                    owner_hash,
+                    staff_hash,
+                    str(data.get("secondary_backup_dir", cur_row.get("secondary_backup_dir", ""))).strip(),
+                    fy_enabled,
+                    fy_label,
                     now,
                 ),
             )
+            self._write_audit(conn, actor_role, "settings_change", "settings", "1", "Updated hotel settings")
 
     def load_sample_data(self, include_sample_bills: bool = True) -> None:
         """Populate optional sample hotel profile, room types, meal plans, terms, and sample bill."""
@@ -638,7 +844,31 @@ class Database:
                 }
             )
 
-    def get_next_invoice_no(self) -> str:
+    def sync_financial_year_numbering(self, today: date | None = None) -> None:
+        """If FY numbering is enabled and 1 April rolled over, reset counter to 1 with new FY prefix."""
+        target = today or date.today()
+        current_fy = get_financial_year_label(target)
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT fy_numbering_enabled, fy_current_label, invoice_prefix FROM settings WHERE id = 1"
+            ).fetchone()
+            if not row or not row["fy_numbering_enabled"]:
+                return
+            if row["fy_current_label"] != current_fy:
+                conn.execute(
+                    """
+                    UPDATE settings SET
+                        fy_current_label = ?,
+                        invoice_prefix = ?,
+                        next_invoice_number = 1,
+                        updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (current_fy, current_fy, _now_iso()),
+                )
+
+    def get_next_invoice_no(self, today: date | None = None) -> str:
+        self.sync_financial_year_numbering(today=today)
         with self.connect() as conn:
             s = dict(conn.execute("SELECT * FROM settings WHERE id = 1").fetchone() or {})
             prefix = str(s.get("invoice_prefix", "037-"))
@@ -792,9 +1022,12 @@ class Database:
             )
             return int(cur.lastrowid)
 
-    def delete_customer(self, customer_id: int) -> None:
+    def delete_customer(self, customer_id: int, actor_role: str = "Owner") -> None:
         with self.connect() as conn:
+            row = conn.execute("SELECT name FROM customers WHERE id = ?", (customer_id,)).fetchone()
             conn.execute("DELETE FROM customers WHERE id = ?", (customer_id,))
+            if row:
+                self._write_audit(conn, actor_role, "delete_customer", "customer", customer_id, f"Deleted customer '{row['name']}'")
 
     def find_duplicate_customers(self) -> list[list[dict[str, Any]]]:
         """Group potential duplicate customers by normalized contact or normalized name."""
@@ -812,7 +1045,7 @@ class Database:
             groups.setdefault(key, []).append(c)
         return [grp for grp in groups.values() if len(grp) > 1]
 
-    def merge_customers(self, keep_id: int, merge_ids: list[int]) -> None:
+    def merge_customers(self, keep_id: int, merge_ids: list[int], actor_role: str = "Owner") -> None:
         """Merge duplicate customers into keep_id, repointing all bills cleanly."""
         others = [int(mid) for mid in merge_ids if int(mid) != int(keep_id)]
         if not others:
@@ -849,6 +1082,14 @@ class Database:
                     now,
                     keep_id,
                 ),
+            )
+            self._write_audit(
+                conn,
+                actor_role,
+                "merge_customers",
+                "customer",
+                keep_id,
+                f"Merged {len(others)} duplicate customer(s) into '{merged.get('name', '')}'",
             )
 
     def _upsert_customer_for_bill(
@@ -937,7 +1178,12 @@ class Database:
     # ------------------------------------------------------------------
     # Bills
     # ------------------------------------------------------------------
-    def save_bill(self, bill_data: dict[str, Any], bill_id: int | None = None) -> int:
+    def save_bill(
+        self,
+        bill_data: dict[str, Any],
+        bill_id: int | None = None,
+        actor_role: str = "Owner",
+    ) -> int:
         """Create or update a bill with its room lines, payments, and auto-saved customer."""
         now = _now_iso()
         invoice_no = validate_invoice_no(str(bill_data.get("invoice_no", "")))
@@ -1241,7 +1487,51 @@ class Database:
                     ),
                 )
 
+            action_name = "create_bill" if bill_id is None else ("cancel_bill" if status == "Cancelled" else "edit_bill")
+            self._write_audit(
+                conn,
+                actor_role,
+                action_name,
+                "bill",
+                saved_id,
+                f"{invoice_no} | {guest_name} | Status: {status} | Total: ₹ {totals['grand_total']:.2f}",
+            )
+
             return saved_id
+
+    def add_payment_to_bill(
+        self,
+        bill_id: int,
+        payment_date: str,
+        payment_type: str,
+        amount: float,
+        actor_role: str = "Owner",
+    ) -> None:
+        """Append a quick payment to an existing bill and recalculate paid/balance totals."""
+        amt = max(0.0, round_money(amount))
+        if amt <= 0:
+            raise ValueError("Payment amount must be greater than zero.")
+        bill = self.get_bill(bill_id)
+        if not bill:
+            raise ValueError("Bill not found.")
+        payments = list(bill.get("payments", []))
+        payments.append(
+            {
+                "payment_date": payment_date.strip(),
+                "payment_type": payment_type.strip() or "Cash",
+                "amount": amt,
+            }
+        )
+        bill["payments"] = payments
+        bill["round_off_enabled"] = abs(float(bill.get("round_off", 0.0))) > 0.0001
+        self.save_bill(bill, bill_id=bill_id, actor_role=actor_role)
+        self.log_audit(
+            actor_role,
+            "add_payment",
+            "bill",
+            bill_id,
+            f"Added {payment_type} payment of ₹ {amt:.2f} to {bill['invoice_no']}",
+        )
 
     def get_bill(self, bill_id: int) -> dict[str, Any] | None:
         with self.connect() as conn:
@@ -1272,15 +1562,18 @@ class Database:
         search: str = "",
         date_from: str = "",
         date_to: str = "",
+        date_field: str = "arrival_date",
         balance_filter: str = "all",
         status_filter: str = "all",
         deleted_only: bool = False,
     ) -> list[dict[str, Any]]:
-        """Filter bills by search query, arrival date range, balance status, bill status, or trash state."""
+        """Filter bills by search query, arrival/departure date range, balance status, bill status, or trash state."""
         clauses: list[str] = [
             "b.deleted_at IS NOT NULL" if deleted_only else "b.deleted_at IS NULL"
         ]
         params: list[Any] = []
+
+        col_date = "b.departure_date" if date_field == "departure_date" else "b.arrival_date"
 
         q = search.strip().lower()
         if q:
@@ -1297,10 +1590,10 @@ class Database:
             params.extend([like, like, like, like, like])
 
         if date_from:
-            clauses.append("b.arrival_date >= ?")
+            clauses.append(f"{col_date} >= ?")
             params.append(date_from)
         if date_to:
-            clauses.append("b.arrival_date <= ?")
+            clauses.append(f"{col_date} <= ?")
             params.append(date_to)
 
         if balance_filter == "due":
@@ -1329,32 +1622,54 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def soft_delete_bill(self, bill_id: int) -> None:
+    def soft_delete_bill(self, bill_id: int, actor_role: str = "Owner") -> None:
         now = _now_iso()
         with self.connect() as conn:
+            row = conn.execute("SELECT invoice_no, guest_name FROM bills WHERE id = ?", (bill_id,)).fetchone()
             conn.execute(
                 "UPDATE bills SET deleted_at = ?, updated_at = ? WHERE id = ?",
                 (now, now, bill_id),
             )
+            if row:
+                self._write_audit(
+                    conn, actor_role, "delete_bill", "bill", bill_id,
+                    f"Moved {row['invoice_no']} ({row['guest_name']}) to Recycle Bin",
+                )
 
-    def restore_bill(self, bill_id: int) -> None:
+    def restore_bill(self, bill_id: int, actor_role: str = "Owner") -> None:
         now = _now_iso()
         with self.connect() as conn:
+            row = conn.execute("SELECT invoice_no, guest_name FROM bills WHERE id = ?", (bill_id,)).fetchone()
             conn.execute(
                 "UPDATE bills SET deleted_at = NULL, updated_at = ? WHERE id = ?",
                 (now, bill_id),
             )
+            if row:
+                self._write_audit(
+                    conn, actor_role, "restore_bill", "bill", bill_id,
+                    f"Restored {row['invoice_no']} ({row['guest_name']}) from Recycle Bin",
+                )
 
-    def permanently_delete_bill(self, bill_id: int) -> None:
+    def permanently_delete_bill(self, bill_id: int, actor_role: str = "Owner") -> None:
         with self.connect() as conn:
+            row = conn.execute("SELECT invoice_no, guest_name FROM bills WHERE id = ?", (bill_id,)).fetchone()
             conn.execute("DELETE FROM bills WHERE id = ?", (bill_id,))
+            if row:
+                self._write_audit(
+                    conn, actor_role, "permanent_delete_bill", "bill", bill_id,
+                    f"Permanently deleted {row['invoice_no']} ({row['guest_name']})",
+                )
 
-    def delete_bill(self, bill_id: int) -> None:
+    def delete_bill(self, bill_id: int, actor_role: str = "Owner") -> None:
         """Soft-delete a bill into the Recycle Bin."""
-        self.soft_delete_bill(bill_id)
+        self.soft_delete_bill(bill_id, actor_role=actor_role)
 
     def get_dashboard_summary(self, today_iso: str | None = None) -> dict[str, Any]:
         today_str = today_iso or date.today().strftime("%Y-%m-%d")
+        today_dt = datetime.strptime(today_str, "%Y-%m-%d").date()
+        month_prefix = today_str[:7] + "%"
+        seven_days_ago = (today_dt - timedelta(days=6)).strftime("%Y-%m-%d")
+
         with self.connect() as conn:
             totals = conn.execute(
                 """
@@ -1363,17 +1678,18 @@ class Database:
                     COALESCE(SUM(grand_total), 0.0) AS total_billed,
                     COALESCE(SUM(total_paid), 0.0) AS total_collected,
                     COALESCE(SUM(CASE WHEN balance_due > 0.009 THEN balance_due ELSE 0.0 END), 0.0) AS pending_balance,
-                    COALESCE(SUM(CASE WHEN balance_due > 0.009 THEN 1 ELSE 0 END), 0) AS pending_count
+                    COALESCE(SUM(CASE WHEN balance_due > 0.009 THEN 1 ELSE 0 END), 0) AS pending_count,
+                    COALESCE(SUM(CASE WHEN bill_date LIKE ? THEN grand_total ELSE 0.0 END), 0.0) AS month_billed,
+                    COALESCE(SUM(CASE WHEN bill_date LIKE ? THEN total_paid ELSE 0.0 END), 0.0) AS month_collected
                 FROM bills
                 WHERE deleted_at IS NULL AND status != 'Cancelled'
-                """
+                """,
+                (month_prefix, month_prefix),
             ).fetchone()
 
             arrivals = conn.execute(
                 """
-                SELECT
-                    b.*,
-                    COALESCE(GROUP_CONCAT(DISTINCT l.room_type), '') AS room_summary
+                SELECT b.*, COALESCE(GROUP_CONCAT(DISTINCT l.room_type), '') AS room_summary
                 FROM bills b
                 LEFT JOIN bill_room_lines l ON l.bill_id = b.id
                 WHERE b.deleted_at IS NULL AND b.status != 'Cancelled' AND b.arrival_date = ?
@@ -1383,11 +1699,38 @@ class Database:
                 (today_str,),
             ).fetchall()
 
+            checkouts = conn.execute(
+                """
+                SELECT b.*, COALESCE(GROUP_CONCAT(DISTINCT l.room_type), '') AS room_summary
+                FROM bills b
+                LEFT JOIN bill_room_lines l ON l.bill_id = b.id
+                WHERE b.deleted_at IS NULL AND b.status != 'Cancelled' AND b.departure_date = ?
+                GROUP BY b.id
+                ORDER BY b.id DESC
+                """,
+                (today_str,),
+            ).fetchall()
+
+            in_house = conn.execute(
+                """
+                SELECT b.*, COALESCE(GROUP_CONCAT(DISTINCT l.room_type), '') AS room_summary
+                FROM bills b
+                LEFT JOIN bill_room_lines l ON l.bill_id = b.id
+                WHERE b.deleted_at IS NULL
+                  AND b.status IN ('Confirmed', 'Checked-in')
+                  AND (
+                      b.status = 'Checked-in'
+                      OR (b.arrival_date <= ? AND b.departure_date > ?)
+                  )
+                GROUP BY b.id
+                ORDER BY b.arrival_date DESC
+                """,
+                (today_str, today_str),
+            ).fetchall()
+
             pending_bills = conn.execute(
                 """
-                SELECT
-                    b.*,
-                    COALESCE(GROUP_CONCAT(DISTINCT l.room_type), '') AS room_summary
+                SELECT b.*, COALESCE(GROUP_CONCAT(DISTINCT l.room_type), '') AS room_summary
                 FROM bills b
                 LEFT JOIN bill_room_lines l ON l.bill_id = b.id
                 WHERE b.deleted_at IS NULL AND b.status != 'Cancelled' AND b.balance_due > 0.009
@@ -1397,29 +1740,198 @@ class Database:
                 """
             ).fetchall()
 
-            recent_bills = conn.execute(
+            rev_rows = conn.execute(
                 """
+                SELECT bill_date, COALESCE(SUM(grand_total), 0.0) AS rev
+                FROM bills
+                WHERE deleted_at IS NULL AND status != 'Cancelled'
+                  AND bill_date >= ? AND bill_date <= ?
+                GROUP BY bill_date
+                """,
+                (seven_days_ago, today_str),
+            ).fetchall()
+            rev_map = {r["bill_date"]: float(r["rev"]) for r in rev_rows}
+            seven_day_revenue = []
+            for offset in range(6, -1, -1):
+                d = today_dt - timedelta(days=offset)
+                iso = d.strftime("%Y-%m-%d")
+                seven_day_revenue.append((d.strftime("%d %b"), rev_map.get(iso, 0.0)))
+
+            s_row = conn.execute(
+                "SELECT last_integrity_check, last_integrity_status, secondary_backup_dir FROM settings WHERE id = 1"
+            ).fetchone()
+
+        backups = self.list_backups()
+        latest_bkp = backups[0].name if backups else "None"
+        return {
+            "today_date": today_str,
+            "todays_arrivals_count": len(arrivals),
+            "todays_arrivals": [dict(r) for r in arrivals],
+            "todays_checkouts_count": len(checkouts),
+            "todays_checkouts": [dict(r) for r in checkouts],
+            "in_house_count": len(in_house),
+            "in_house_guests": [dict(r) for r in in_house],
+            "total_bills": int(totals["total_bills"]),
+            "total_billed": float(totals["total_billed"]),
+            "total_collected": float(totals["total_collected"]),
+            "this_month_billed": float(totals["month_billed"]),
+            "this_month_collected": float(totals["month_collected"]),
+            "pending_balance": float(totals["pending_balance"]),
+            "pending_count": int(totals["pending_count"]),
+            "pending_bills": [dict(r) for r in pending_bills],
+            "seven_day_revenue": seven_day_revenue,
+            "backup_count": len(backups),
+            "latest_backup": latest_bkp,
+            "integrity_date": str(s_row["last_integrity_check"] or "") if s_row else "",
+            "integrity_status": str(s_row["last_integrity_status"] or "") if s_row else "",
+            "secondary_backup_dir": str(s_row["secondary_backup_dir"] or "") if s_row else "",
+        }
+
+    def get_reports_data(self, date_from: str = "", date_to: str = "") -> dict[str, Any]:
+        """Aggregate revenue, GST (B2B/B2C & by rate), collections, outstanding, and series."""
+        clauses = ["b.deleted_at IS NULL", "b.status != 'Cancelled'"]
+        params: list[Any] = []
+        if date_from:
+            clauses.append("b.bill_date >= ?")
+            params.append(date_from)
+        if date_to:
+            clauses.append("b.bill_date <= ?")
+            params.append(date_to)
+        where_sql = " AND ".join(clauses)
+
+        with self.connect() as conn:
+            rev = dict(
+                conn.execute(
+                    f"""
+                    SELECT
+                        COUNT(*) AS bill_count,
+                        COALESCE(SUM(b.discount_amount), 0.0) AS total_discount,
+                        COALESCE(SUM(b.total_before_tax), 0.0) AS before_tax,
+                        COALESCE(SUM(b.total_cgst), 0.0) AS total_cgst,
+                        COALESCE(SUM(b.total_sgst), 0.0) AS total_sgst,
+                        COALESCE(SUM(b.gst_amount), 0.0) AS total_gst,
+                        COALESCE(SUM(b.round_off), 0.0) AS total_round_off,
+                        COALESCE(SUM(b.grand_total), 0.0) AS grand_total,
+                        COALESCE(SUM(b.total_paid), 0.0) AS total_collected,
+                        COALESCE(SUM(CASE WHEN b.balance_due > 0.009 THEN b.balance_due ELSE 0.0 END), 0.0) AS outstanding_balance
+                    FROM bills b
+                    WHERE {where_sql}
+                    """,
+                    params,
+                ).fetchone()
+            )
+
+            b2b_b2c_rows = conn.execute(
+                f"""
                 SELECT
-                    b.*,
-                    COALESCE(GROUP_CONCAT(DISTINCT l.room_type), '') AS room_summary
+                    CASE WHEN TRIM(b.guest_gstin) != '' THEN 'B2B (Registered GSTIN)' ELSE 'B2C (Unregistered)' END AS segment,
+                    COUNT(*) AS bills_count,
+                    COALESCE(SUM(b.total_before_tax), 0.0) AS taxable_amount,
+                    COALESCE(SUM(b.total_cgst), 0.0) AS cgst_amount,
+                    COALESCE(SUM(b.total_sgst), 0.0) AS sgst_amount,
+                    COALESCE(SUM(b.gst_amount), 0.0) AS gst_amount,
+                    COALESCE(SUM(b.grand_total), 0.0) AS grand_total
                 FROM bills b
-                LEFT JOIN bill_room_lines l ON l.bill_id = b.id
-                WHERE b.deleted_at IS NULL
-                GROUP BY b.id
-                ORDER BY b.updated_at DESC, b.id DESC
-                LIMIT 15
-                """
+                WHERE {where_sql}
+                GROUP BY segment
+                ORDER BY segment ASC
+                """,
+                params,
             ).fetchall()
 
-            return {
-                "today_date": today_str,
-                "todays_arrivals_count": len(arrivals),
-                "todays_arrivals": [dict(r) for r in arrivals],
-                "total_bills": int(totals["total_bills"]),
-                "total_billed": float(totals["total_billed"]),
-                "total_collected": float(totals["total_collected"]),
-                "pending_balance": float(totals["pending_balance"]),
-                "pending_count": int(totals["pending_count"]),
-                "pending_bills": [dict(r) for r in pending_bills],
-                "recent_bills": [dict(r) for r in recent_bills],
-            }
+            gst_rate_rows = conn.execute(
+                f"""
+                SELECT
+                    gst_pct,
+                    COUNT(*) AS line_count,
+                    COALESCE(SUM(taxable_amount), 0.0) AS taxable_amount,
+                    COALESCE(SUM(cgst_amount), 0.0) AS cgst_amount,
+                    COALESCE(SUM(sgst_amount), 0.0) AS sgst_amount,
+                    COALESCE(SUM(cgst_amount + sgst_amount), 0.0) AS total_gst
+                FROM (
+                    SELECT
+                        CASE WHEN b.gst_enabled = 1 THEN (rl.cgst_rate + rl.sgst_rate) ELSE 0.0 END AS gst_pct,
+                        rl.taxable_amount, rl.cgst_amount, rl.sgst_amount
+                    FROM bill_room_lines rl
+                    JOIN bills b ON b.id = rl.bill_id
+                    WHERE {where_sql}
+                    UNION ALL
+                    SELECT
+                        CASE WHEN b.gst_enabled = 1 THEN sl.gst_rate ELSE 0.0 END AS gst_pct,
+                        sl.amount AS taxable_amount, sl.cgst_amount, sl.sgst_amount
+                    FROM bill_service_lines sl
+                    JOIN bills b ON b.id = sl.bill_id
+                    WHERE {where_sql}
+                )
+                GROUP BY gst_pct
+                ORDER BY gst_pct ASC
+                """,
+                params + params,
+            ).fetchall()
+
+            pay_rows = conn.execute(
+                f"""
+                SELECT
+                    p.payment_type,
+                    COUNT(p.id) AS payment_count,
+                    COALESCE(SUM(p.amount), 0.0) AS total_amount
+                FROM bill_payments p
+                JOIN bills b ON b.id = p.bill_id
+                WHERE {where_sql}
+                GROUP BY p.payment_type
+                ORDER BY total_amount DESC
+                """,
+                params,
+            ).fetchall()
+
+            out_rows = conn.execute(
+                f"""
+                SELECT
+                    b.guest_name,
+                    MAX(b.guest_contact) AS guest_contact,
+                    MAX(b.guest_company) AS guest_company,
+                    COUNT(b.id) AS bill_count,
+                    COALESCE(SUM(b.grand_total), 0.0) AS total_billed,
+                    COALESCE(SUM(b.total_paid), 0.0) AS total_paid,
+                    COALESCE(SUM(b.balance_due), 0.0) AS balance_due
+                FROM bills b
+                WHERE {where_sql} AND b.balance_due > 0.009
+                GROUP BY LOWER(TRIM(b.guest_name)), TRIM(b.guest_contact)
+                ORDER BY balance_due DESC
+                """,
+                params,
+            ).fetchall()
+
+            daily_rows = conn.execute(
+                f"""
+                SELECT b.bill_date AS period, COALESCE(SUM(b.grand_total), 0.0) AS total
+                FROM bills b
+                WHERE {where_sql}
+                GROUP BY b.bill_date
+                ORDER BY b.bill_date ASC
+                LIMIT 31
+                """,
+                params,
+            ).fetchall()
+
+            monthly_rows = conn.execute(
+                f"""
+                SELECT SUBSTR(b.bill_date, 1, 7) AS period, COALESCE(SUM(b.grand_total), 0.0) AS total
+                FROM bills b
+                WHERE {where_sql}
+                GROUP BY SUBSTR(b.bill_date, 1, 7)
+                ORDER BY period ASC
+                LIMIT 24
+                """,
+                params,
+            ).fetchall()
+
+        return {
+            "revenue_summary": rev,
+            "b2b_b2c": [dict(r) for r in b2b_b2c_rows],
+            "gst_by_rate": [dict(r) for r in gst_rate_rows],
+            "collections_by_mode": [dict(r) for r in pay_rows],
+            "outstanding_by_customer": [dict(r) for r in out_rows],
+            "daily_series": [(r["period"], float(r["total"])) for r in daily_rows],
+            "monthly_series": [(r["period"], float(r["total"])) for r in monthly_rows],
+        }

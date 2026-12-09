@@ -116,7 +116,12 @@ class CustomersPage(QtWidgets.QWidget):
         super().__init__(parent)
         self.db = db
         self._current_customers: list[dict[str, Any]] = []
+        self._actor_role = "Owner"
         self._build_ui()
+
+    def set_actor_role(self, role: str) -> None:
+        self._actor_role = role or "Owner"
+        self._update_buttons()
 
     def _build_ui(self) -> None:
         root = QtWidgets.QVBoxLayout(self)
@@ -217,7 +222,7 @@ class CustomersPage(QtWidgets.QWidget):
     def _update_buttons(self) -> None:
         has_sel = self._selected_customer_id() is not None
         self.edit_btn.setEnabled(has_sel)
-        self.delete_btn.setEnabled(has_sel)
+        self.delete_btn.setEnabled(has_sel and self._actor_role == "Owner")
 
     def refresh(self) -> None:
         customers = self.db.list_customers(self.search_edit.text())
@@ -268,6 +273,9 @@ class CustomersPage(QtWidgets.QWidget):
             self.data_changed.emit()
 
     def _on_delete(self) -> None:
+        if self._actor_role != "Owner":
+            show_error(self, "Permission Denied", "Only Owner PIN can delete customers.")
+            return
         cid = self._selected_customer_id()
         if cid is None:
             return
@@ -280,7 +288,7 @@ class CustomersPage(QtWidgets.QWidget):
             f"Delete customer '{customer['name']}'?\n\nExisting bills will keep their guest details.",
         )
         if ok:
-            self.db.delete_customer(cid)
+            self.db.delete_customer(cid, actor_role=self._actor_role)
             self.refresh()
             self.data_changed.emit()
 

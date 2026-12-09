@@ -158,3 +158,32 @@ def test_gstin_checksum_contact_slabs_services_discount_round_off_and_cancel() -
 
     wa = build_whatsapp_url("9876543210", "Hello Guest")
     assert wa.startswith("https://wa.me/919876543210?")
+
+
+def test_decimal_multiline_gst_rounding_and_fy_helpers() -> None:
+    from datetime import date
+    from app.utils import get_financial_year_label, get_financial_year_range
+
+    # Half-up tie cases across multiple lines (1000.50 @ 2.5% = 25.0125 -> 25.01; 500.20 @ 2.5% = 12.505 -> 12.51)
+    l1 = calculate_room_line(
+        days=1, rate=1000.50, extra_bed_amount=0.0, gst_enabled=True, cgst_rate=2.5, sgst_rate=2.5
+    )
+    l2 = calculate_room_line(
+        days=1, rate=500.20, extra_bed_amount=0.0, gst_enabled=True, cgst_rate=2.5, sgst_rate=2.5
+    )
+    assert l1["cgst_amount"] == 25.01
+    assert l2["cgst_amount"] == 12.51
+    assert l2["line_total"] == 525.22
+
+    totals = calculate_bill_totals([l1, l2], [], round_off_enabled=False)
+    assert totals["total_before_tax"] == 1500.70
+    assert totals["total_cgst"] == 37.52
+    assert totals["total_sgst"] == 37.52
+    assert totals["gst_amount"] == 75.04
+    assert totals["grand_total"] == 1575.74
+
+    # Financial Year boundary on 31 March vs 1 April
+    assert get_financial_year_label(date(2026, 3, 31)) == "2025-26/"
+    assert get_financial_year_label(date(2026, 4, 1)) == "2026-27/"
+    assert get_financial_year_range(date(2026, 3, 31)) == ("2025-04-01", "2026-03-31")
+    assert get_financial_year_range(date(2026, 4, 1)) == ("2026-04-01", "2027-03-31")

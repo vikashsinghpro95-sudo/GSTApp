@@ -16,6 +16,8 @@ from app.exporter import (
     export_bills_to_excel,
     export_customers_to_csv,
     export_customers_to_excel,
+    export_report_section_to_csv,
+    export_reports_to_excel,
     parse_customers_import_file,
 )
 from app.pdf_generator import (
@@ -313,3 +315,54 @@ def test_services_discount_cancellation_receipt_pdf_and_customer_import_export(t
     xlsx_c = export_customers_to_excel(custs, tmp_path / "custs.xlsx")
     assert len(parse_customers_import_file(csv_c)) == 1
     assert len(parse_customers_import_file(xlsx_c)) == 1
+
+
+def test_phase4_multisheet_bills_excel_and_reports_exports(tmp_path: Path) -> None:
+    db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+    db.save_bill(
+        {
+            "invoice_no": "2026-27/00001",
+            "bill_date": "2026-04-10",
+            "guest_name": "Corporate Guest",
+            "guest_gstin": "27AAPFU0939F1ZV",
+            "arrival_date": "2026-04-10",
+            "departure_date": "2026-04-11",
+            "room_lines": [
+                {
+                    "room_type": "Executive",
+                    "hsn_code": "9963",
+                    "checkin_datetime": "2026-04-10 12:00",
+                    "checkout_datetime": "2026-04-11 10:00",
+                    "days": 1,
+                    "rate": 4000.0,
+                    "cgst_rate": 6.0,
+                    "sgst_rate": 6.0,
+                }
+            ],
+            "service_lines": [
+                {"description": "Laundry", "hsn_code": "9997", "qty": 1, "rate": 200.0, "gst_rate": 5.0}
+            ],
+            "payments": [{"payment_date": "2026-04-10", "payment_type": "Card", "amount": 2000.0}],
+        }
+    )
+
+    bills_xlsx = export_bills_to_excel(db.list_bills(), tmp_path / "full_bills.xlsx", db=db)
+    wb = load_workbook(bills_xlsx)
+    assert wb.sheetnames == ["Hotel Bills", "Line Items", "GST Summary"]
+    assert wb["Line Items"].max_row == 3  # Header + 1 room + 1 service
+    assert "B2B vs B2C Summary" in [c.value for col in wb["GST Summary"].iter_rows(values_only=False) for c in col]
+
+    rep = db.get_reports_data()
+    rep_xlsx = export_reports_to_excel(rep, tmp_path / "reports.xlsx", period_label="2026-27")
+    rwb = load_workbook(rep_xlsx)
+    assert rwb.sheetnames == [
+        "Revenue Summary",
+        "GST by Rate",
+        "Collections by Mode",
+        "Outstanding Customers",
+        "Revenue Trend",
+    ]
+    csv_sec = export_report_section_to_csv(
+        ["Payment Mode", "Amount"], [["Card", 2000.0]], tmp_path / "modes.csv"
+    )
+    assert csv_sec.exists()

@@ -337,6 +337,8 @@ def test_v1_to_v2_migration_preserves_existing_data(tmp_path: Path) -> None:
     assert bills[0]["invoice_no"] == "037-00100"
     assert bills[0]["status"] == "Confirmed"
     assert bills[0]["deleted_at"] is None
+    assert any(p.name.startswith("pre_migrate_") for p in (tmp_path / "backups").glob("pre_migrate_*.db"))
+    assert upgraded.list_audit_logs() == []
 
 
 def test_startup_missing_db_restore_and_logging(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -424,3 +426,122 @@ def test_customer_gstin_search_merge_duplicates_and_services_discount(tmp_path: 
     kept = db.get_customer(c1)
     assert kept is not None and kept["company"] == "Shah Co"
     assert db.get_bill(bid)["customer_id"] == c1
+
+
+def test_phase4_reports_audit_pin_fy_numbering_and_safety_backups(tmp_path: Path) -> None:
+    from app.db import SCHEMA_VERSION, hash_pin, verify_pin
+
+    assert SCHEMA_VERSION == 5
+    sec_dir = tmp_path / "cloud_mirror"
+    db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+
+    # PIN hashing & role authentication
+    owner_hash = hash_pin("9999")
+    staff_hash = hash_pin("1111")
+    assert verify_pin("9999", owner_hash) is True
+    assert verify_pin("0000", owner_hash) is False
+
+    s = db.get_settings()
+    s["pin_enabled"] = 1
+    s["owner_pin_hash"] = owner_hash
+    s["staff_pin_hash"] = staff_hash
+    s["secondary_backup_dir"] = str(sec_dir)
+    s["fy_numbering_enabled"] = 1
+    s["fy_current_label"] = "2025-26"
+    s["next_invoice_number"] = 42
+    db.save_settings(s, actor_role="Owner")
+
+    assert db.authenticate_pin("9999") == "Owner"
+    assert db.authenticate_pin("1111") == "Staff"
+    assert db.authenticate_pin("1234") is None
+
+    # FY rollover on 1 April 2026 resets numbering to 1 with new prefix 2026-27/
+    inv_april = db.get_next_invoice_no(today=date(2026, 4, 1))
+    assert inv_april == "2026-27/00001"
+
+    # B2B and B2C bills + Quick Payment + Dashboard & Reports queries
+    b_b2b = db.save_bill(
+        {
+            "invoice_no": inv_april,
+            "bill_date": "2026-04-05",
+            "status": "Checked-in",
+            "guest_name": "B2B Corp Guest",
+            "guest_gstin": "27AAPFU0939F1ZV",
+            "arrival_date": "2026-04-05",
+            "departure_date": "2026-04-07",
+            "room_lines": [
+                {
+                    "room_type": "Deluxe",
+                    "hsn_code": "9963",
+                    "checkin_datetime": "2026-04-05 12:00",
+                    "checkout_datetime": "2026-04-07 10:00",
+                    "days": 2,
+                    "rate": 3000.0,
+                    "cgst_rate": 6.0,
+                    "sgst_rate": 6.0,
+                }
+            ],
+            "payments": [{"payment_date": "2026-04-05", "payment_type": "Bank", "amount": 2000.0}],
+        },
+        actor_role="Staff",
+    )
+    db.save_bill(
+        {
+            "invoice_no": "2026-27/00002",
+            "bill_date": "2026-04-06",
+            "status": "Checked-out",
+            "guest_name": "Walkin Guest",
+            "arrival_date": "2026-04-05",
+            "departure_date": "2026-04-06",
+            "room_lines": [
+                {
+                    "room_type": "Standard",
+                    "hsn_code": "9963",
+                    "checkin_datetime": "2026-04-05 12:00",
+                    "checkout_datetime": "2026-04-06 10:00",
+                    "days": 1,
+                    "rate": 1000.0,
+                    "cgst_rate": 2.5,
+                    "sgst_rate": 2.5,
+                }
+            ],
+            "payments": [{"payment_date": "2026-04-06", "payment_type": "UPI", "amount": 1050.0}],
+        },
+        actor_role="Owner",
+    )
+
+    db.add_payment_to_bill(b_b2b, "2026-04-06", "UPI", 1000.0, actor_role="Staff")
+    updated_b2b = db.get_bill(b_b2b)
+    assert updated_b2b is not None
+    assert updated_b2b["total_paid"] == 3000.0
+
+    # Dashboard on 2026-04-06: 1 check-out (Walkin), 1 in-house (B2B Corp)
+    dash = db.get_dashboard_summary(today_iso="2026-04-06")
+    assert dash["todays_checkouts_count"] == 1
+    assert dash["in_house_count"] == 1
+    assert dash["this_month_billed"] == 6720.0 + 1050.0
+    assert dash["this_month_collected"] == 4050.0
+    assert len(dash["seven_day_revenue"]) == 7
+
+    # Reports
+    rep = db.get_reports_data(date_from="2026-04-01", date_to="2026-04-30")
+    assert rep["revenue_summary"]["bill_count"] == 2
+    assert len(rep["gst_by_rate"]) == 2
+    b2b_rows = [r for r in rep["b2b_b2c"] if r["segment"].startswith("B2B")]
+    b2c_rows = [r for r in rep["b2b_b2c"] if r["segment"].startswith("B2C")]
+    assert b2b_rows[0]["bills_count"] == 1
+    assert b2c_rows[0]["bills_count"] == 1
+    assert len(rep["outstanding_by_customer"]) == 1
+
+    # Audit log recorded actions with actor roles
+    logs = db.list_audit_logs()
+    assert any(l["action"] == "create_bill" and l["actor_role"] == "Staff" for l in logs)
+    assert any(l["action"] == "add_payment" and l["actor_role"] == "Staff" for l in logs)
+    assert any(l["action"] == "settings_change" and l["actor_role"] == "Owner" for l in logs)
+
+    # Integrity check + Close backup + Secondary mirror
+    ok, msg = db.run_daily_integrity_check(today=date(2026, 4, 6))
+    assert ok is True and msg == "ok"
+    close_bk = db.perform_close_backup(keep_last=10)
+    assert close_bk is not None and close_bk.exists()
+    assert (sec_dir / close_bk.name).exists()

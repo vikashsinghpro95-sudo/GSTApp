@@ -33,16 +33,19 @@ from app.utils import (
     amount_in_words_indian,
     build_whatsapp_url,
     calculate_bill_totals,
+    calculate_extra_bed_amount,
     calculate_room_line,
     calculate_service_line,
     calculate_stay_days,
     format_display_date,
     format_inr,
     lookup_gst_slab_rate,
+    lookup_seasonal_rate,
     parse_iso_date,
     parse_iso_datetime,
     parse_time_12h,
     round_money,
+    split_stay_by_seasons,
     validate_contact_and_email,
     validate_gstin,
     validate_invoice_no,
@@ -102,6 +105,7 @@ class BillEditorPage(QtWidgets.QWidget):
         self._settings: dict[str, Any] = {}
         self._room_types: list[dict[str, Any]] = []
         self._meal_plans: list[dict[str, Any]] = []
+        self._seasonal_tariffs: list[dict[str, Any]] = []
         self._cgst_rate: float = 2.5
         self._sgst_rate: float = 2.5
         self._cancellation_charge: float = 0.0
@@ -237,7 +241,7 @@ class BillEditorPage(QtWidgets.QWidget):
         top_split = QtWidgets.QHBoxLayout()
         top_split.setSpacing(14)
 
-        guest_card = SectionCard("Guest Details (Type Name, Contact, Company, or GSTIN to Autofill)", body)
+        guest_card = SectionCard("Bill To (Company / Agent) & Lead Guest (Type to Autofill)", body)
         self.customer_badge = QtWidgets.QLabel("New Customer (Auto-saves with bill)", self)
         self.customer_badge.setProperty("badge", "info")
         self.customer_badge.setSizePolicy(
@@ -248,35 +252,54 @@ class BillEditorPage(QtWidgets.QWidget):
                 self.customer_badge, 0, QtCore.Qt.AlignmentFlag.AlignVCenter
             )
 
-        g_form = QtWidgets.QFormLayout()
-        g_form.setSpacing(8)
-        self.guest_name_edit = QtWidgets.QLineEdit(self)
-        self.guest_name_edit.setPlaceholderText("Guest full name * (supports English, Hindi, Gujarati)")
-        self.guest_contact_edit = QtWidgets.QLineEdit(self)
-        self.guest_contact_edit.setPlaceholderText("Phone / Mobile number")
+        billto_hdr = QtWidgets.QLabel("Bill To (Company / Agent)", self)
+        billto_hdr.setStyleSheet("font-size: 11px; font-weight: 700; color: #1E3A5F; text-transform: uppercase;")
+        guest_card.main_layout.addWidget(billto_hdr)
+
+        bt_form = QtWidgets.QFormLayout()
+        bt_form.setSpacing(6)
         self.guest_company_edit = QtWidgets.QLineEdit(self)
-        self.guest_company_edit.setPlaceholderText("Company name (optional)")
+        self.guest_company_edit.setPlaceholderText("Company / Travel Agent name (optional)")
         self.guest_gstin_edit = QtWidgets.QLineEdit(self)
-        self.guest_gstin_edit.setPlaceholderText("15-char GSTIN (optional)")
-        self.guest_email_edit = QtWidgets.QLineEdit(self)
-        self.guest_email_edit.setPlaceholderText("Email address (optional)")
-        self.guest_address_edit = QtWidgets.QLineEdit(self)
-        self.guest_address_edit.setPlaceholderText("Address / City (optional)")
+        self.guest_gstin_edit.setPlaceholderText("15-char Company GSTIN (optional)")
         self.guest_state_edit = QtWidgets.QLineEdit(self)
         self.guest_state_edit.setPlaceholderText("State (auto-filled from valid GSTIN)")
+        self.guest_address_edit = QtWidgets.QLineEdit(self)
+        self.guest_address_edit.setPlaceholderText("Company / Billing Address (optional)")
+        self.booker_contact_edit = QtWidgets.QLineEdit(self)
+        self.booker_contact_edit.setPlaceholderText("Booker / Agent phone (optional)")
+        self.booker_email_edit = QtWidgets.QLineEdit(self)
+        self.booker_email_edit.setPlaceholderText("Booker / Agent email (optional)")
+
+        bt_form.addRow("Company / Agent", self.guest_company_edit)
+        bt_form.addRow("Company GSTIN", self.guest_gstin_edit)
+        bt_form.addRow("State", self.guest_state_edit)
+        bt_form.addRow("Billing Address", self.guest_address_edit)
+        bt_form.addRow("Booker Contact", self.booker_contact_edit)
+        bt_form.addRow("Booker Email", self.booker_email_edit)
+        guest_card.main_layout.addLayout(bt_form)
+
+        lead_hdr = QtWidgets.QLabel("Lead Guest Details", self)
+        lead_hdr.setStyleSheet("font-size: 11px; font-weight: 700; color: #1E3A5F; margin-top: 4px; text-transform: uppercase;")
+        guest_card.main_layout.addWidget(lead_hdr)
+
+        g_form = QtWidgets.QFormLayout()
+        g_form.setSpacing(6)
+        self.guest_name_edit = QtWidgets.QLineEdit(self)
+        self.guest_name_edit.setPlaceholderText("Lead guest full name * (English, Hindi, Gujarati)")
+        self.guest_contact_edit = QtWidgets.QLineEdit(self)
+        self.guest_contact_edit.setPlaceholderText("Guest Phone / Mobile number")
+        self.guest_email_edit = QtWidgets.QLineEdit(self)
+        self.guest_email_edit.setPlaceholderText("Guest email address (optional)")
 
         self.guest_warn_lbl = QtWidgets.QLabel("", self)
         self.guest_warn_lbl.setWordWrap(True)
         self.guest_warn_lbl.setStyleSheet("color: #B45309; font-size: 11px; font-weight: 600;")
         self.guest_warn_lbl.setVisible(False)
 
-        g_form.addRow("Guest Name *", self.guest_name_edit)
-        g_form.addRow("Contact", self.guest_contact_edit)
-        g_form.addRow("Company", self.guest_company_edit)
-        g_form.addRow("Guest GSTIN", self.guest_gstin_edit)
-        g_form.addRow("Email", self.guest_email_edit)
-        g_form.addRow("Address", self.guest_address_edit)
-        g_form.addRow("State", self.guest_state_edit)
+        g_form.addRow("Lead Guest *", self.guest_name_edit)
+        g_form.addRow("Guest Contact", self.guest_contact_edit)
+        g_form.addRow("Guest Email", self.guest_email_edit)
         guest_card.main_layout.addLayout(g_form)
         guest_card.main_layout.addWidget(self.guest_warn_lbl)
 
@@ -287,6 +310,7 @@ class BillEditorPage(QtWidgets.QWidget):
                 (self.guest_contact_edit, "contact"),
                 (self.guest_company_edit, "company"),
                 (self.guest_gstin_edit, "gstin"),
+                (self.booker_contact_edit, "booker_contact"),
             ],
             parent=self,
         )
@@ -296,6 +320,8 @@ class BillEditorPage(QtWidgets.QWidget):
         self.guest_gstin_edit.textChanged.connect(self._on_guest_validation_changed)
         self.guest_contact_edit.textChanged.connect(self._on_guest_validation_changed)
         self.guest_email_edit.textChanged.connect(self._on_guest_validation_changed)
+        self.booker_contact_edit.textChanged.connect(self._on_guest_validation_changed)
+        self.booker_email_edit.textChanged.connect(self._on_guest_validation_changed)
         for le in (
             self.guest_name_edit,
             self.guest_contact_edit,
@@ -304,6 +330,8 @@ class BillEditorPage(QtWidgets.QWidget):
             self.guest_email_edit,
             self.guest_address_edit,
             self.guest_state_edit,
+            self.booker_contact_edit,
+            self.booker_email_edit,
         ):
             le.textChanged.connect(self._mark_dirty)
 
@@ -391,10 +419,15 @@ class BillEditorPage(QtWidgets.QWidget):
             apply_dates_btn = QtWidgets.QPushButton("Apply Bill Dates to All Rows", self)
             apply_dates_btn.clicked.connect(self._on_apply_bill_dates_to_all)
 
+            split_season_btn = QtWidgets.QPushButton("Split Seasons", self)
+            split_season_btn.setToolTip("Split rows whose stay spans multiple seasonal tariff ranges")
+            split_season_btn.clicked.connect(self._on_split_all_rooms_by_seasons)
+
             rooms_card.header_layout.addWidget(self.multi_room_spin)
             rooms_card.header_layout.addWidget(add_multi_btn)
             rooms_card.header_layout.addWidget(dup_row_btn)
             rooms_card.header_layout.addWidget(apply_dates_btn)
+            rooms_card.header_layout.addWidget(split_season_btn)
 
         self.room_table = QtWidgets.QTableWidget(0, 16, self)
         self.room_table.setHorizontalHeaderLabels(
@@ -572,14 +605,62 @@ class BillEditorPage(QtWidgets.QWidget):
         layout.addLayout(mid_split)
 
         # ------------------------------------------------------------------
-        # CARD 4: PAYMENTS RECEIVED & BALANCE
+        # CARD 4: ADVANCE / BOOKING PAYMENT + PAYMENTS RECEIVED & BALANCE
         # ------------------------------------------------------------------
-        pay_card = SectionCard("Payments Received", body)
+        pay_card = SectionCard("Advance & Payments Received", body)
         add_pay_btn = QtWidgets.QPushButton("+ Add Payment", self)
         add_pay_btn.setProperty("variant", "primary")
         add_pay_btn.clicked.connect(lambda: self._add_payment_row())
         if pay_card.header_layout:
             pay_card.header_layout.addWidget(add_pay_btn)
+
+        adv_frame = QtWidgets.QFrame(self)
+        adv_frame.setStyleSheet(
+            "background: #EFF6FF; border: 1px solid #BFDBFE; border-radius: 6px; padding: 6px;"
+        )
+        adv_row = QtWidgets.QHBoxLayout(adv_frame)
+        adv_row.setContentsMargins(8, 6, 8, 6)
+        adv_row.setSpacing(8)
+
+        adv_lbl = QtWidgets.QLabel("Advance / Booking Amt:", self)
+        adv_lbl.setStyleSheet("font-weight: 700; color: #1E3A5F; border: none;")
+
+        self.advance_amount_spin = NoWheelDoubleSpinBox(self)
+        self.advance_amount_spin.setRange(0.0, 99_999_999.99)
+        self.advance_amount_spin.setDecimals(2)
+        self.advance_amount_spin.setPrefix("₹ ")
+        self.advance_amount_spin.setMinimumWidth(118)
+
+        self.advance_date_edit = NoWheelDateEdit(self)
+        self.advance_date_edit.setCalendarPopup(True)
+        self.advance_date_edit.setDisplayFormat("dd-MM-yyyy")
+        self.advance_date_edit.setDate(QtCore.QDate.currentDate())
+
+        self.advance_mode_combo = NoWheelComboBox(self)
+        self.advance_mode_combo.addItems(PAYMENT_TYPES)
+
+        self.advance_ref_edit = QtWidgets.QLineEdit(self)
+        self.advance_ref_edit.setPlaceholderText("Advance Ref / UTR / Receipt No.")
+
+        self.apply_advance_btn = QtWidgets.QPushButton("Record Advance", self)
+        self.apply_advance_btn.setProperty("variant", "success")
+        self.apply_advance_btn.clicked.connect(self._sync_advance_payment_row)
+
+        for w in (self.advance_amount_spin,):
+            w.valueChanged.connect(lambda _v: self._on_advance_fields_edited())
+        self.advance_date_edit.dateChanged.connect(lambda _d: self._on_advance_fields_edited())
+        self.advance_mode_combo.currentTextChanged.connect(lambda _t: self._on_advance_fields_edited())
+        self.advance_ref_edit.textChanged.connect(lambda _t: self._on_advance_fields_edited())
+
+        adv_row.addWidget(adv_lbl)
+        adv_row.addWidget(self.advance_amount_spin)
+        adv_row.addWidget(QtWidgets.QLabel("Date:", self))
+        adv_row.addWidget(self.advance_date_edit)
+        adv_row.addWidget(QtWidgets.QLabel("Mode:", self))
+        adv_row.addWidget(self.advance_mode_combo)
+        adv_row.addWidget(self.advance_ref_edit, 1)
+        adv_row.addWidget(self.apply_advance_btn)
+        pay_card.main_layout.addWidget(adv_frame)
 
         self.no_payment_lbl = QtWidgets.QLabel("No Payment Received...", self)
         self.no_payment_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
@@ -589,21 +670,22 @@ class BillEditorPage(QtWidgets.QWidget):
         )
         pay_card.main_layout.addWidget(self.no_payment_lbl)
 
-        self.payment_table = QtWidgets.QTableWidget(0, 5, self)
+        self.payment_table = QtWidgets.QTableWidget(0, 6, self)
         self.payment_table.setHorizontalHeaderLabels(
-            ["Payment Date", "Payment Type", "Amount (₹)", "Receipt", ""]
+            ["Payment Date", "Payment Type", "Amount (₹)", "Reference", "Receipt", ""]
         )
         self.payment_table.verticalHeader().setVisible(False)
         self.payment_table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.NoSelection)
         self.payment_table.setMinimumHeight(130)
         phdr = self.payment_table.horizontalHeader()
         phdr.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        phdr.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        phdr.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
         phdr.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Stretch)
-        phdr.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        phdr.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.Stretch)
         phdr.setSectionResizeMode(4, QtWidgets.QHeaderView.ResizeMode.Fixed)
-        self.payment_table.setColumnWidth(3, 92)
-        self.payment_table.setColumnWidth(4, 46)
+        phdr.setSectionResizeMode(5, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        self.payment_table.setColumnWidth(4, 92)
+        self.payment_table.setColumnWidth(5, 46)
         pay_card.main_layout.addWidget(self.payment_table)
 
         bal_bar = QtWidgets.QHBoxLayout()
@@ -634,6 +716,7 @@ class BillEditorPage(QtWidgets.QWidget):
         self._settings = self.db.get_settings()
         self._room_types = self.db.list_room_types()
         self._meal_plans = self.db.list_meal_plans()
+        self._seasonal_tariffs = self.db.list_seasonal_tariffs()
 
     def refresh_masters(self) -> None:
         self._reload_settings_and_masters()
@@ -693,7 +776,14 @@ class BillEditorPage(QtWidgets.QWidget):
             self.guest_email_edit.clear()
             self.guest_address_edit.clear()
             self.guest_state_edit.clear()
+            self.booker_contact_edit.clear()
+            self.booker_email_edit.clear()
             self.guest_warn_lbl.setVisible(False)
+
+            self.advance_amount_spin.setValue(0.0)
+            self.advance_date_edit.setDate(QtCore.QDate.currentDate())
+            self.advance_mode_combo.setCurrentIndex(0)
+            self.advance_ref_edit.clear()
 
             self.invoice_no_edit.setText(self.db.get_next_invoice_no())
             self.register_no_edit.clear()
@@ -768,6 +858,8 @@ class BillEditorPage(QtWidgets.QWidget):
             self.guest_email_edit.setText(bill.get("guest_email", ""))
             self.guest_address_edit.setText(bill.get("guest_address", ""))
             self.guest_state_edit.setText(bill.get("guest_state", ""))
+            self.booker_contact_edit.setText(bill.get("booker_contact", ""))
+            self.booker_email_edit.setText(bill.get("booker_email", ""))
 
             if as_duplicate:
                 self.invoice_no_edit.setText(self.db.get_next_invoice_no())
@@ -829,9 +921,23 @@ class BillEditorPage(QtWidgets.QWidget):
                 self._add_service_row(svc_data=svc, mark_dirty=False)
 
             self.payment_table.setRowCount(0)
+            self.advance_amount_spin.setValue(0.0)
+            self.advance_date_edit.setDate(QtCore.QDate.currentDate())
+            self.advance_mode_combo.setCurrentIndex(0)
+            self.advance_ref_edit.clear()
             if not as_duplicate:
+                adv_loaded = False
                 for pay in bill.get("payments", []):
                     self._add_payment_row(pay_data=pay, mark_dirty=False)
+                    if pay.get("is_advance") and not adv_loaded:
+                        adv_loaded = True
+                        self.advance_amount_spin.setValue(float(pay.get("amount", 0.0)))
+                        if pay.get("payment_date"):
+                            ad = parse_iso_date(pay["payment_date"])
+                            self.advance_date_edit.setDate(QtCore.QDate(ad.year, ad.month, ad.day))
+                        if pay.get("payment_type"):
+                            self.advance_mode_combo.setCurrentText(str(pay["payment_type"]))
+                        self.advance_ref_edit.setText(str(pay.get("reference", "")))
 
             self._sync_payment_empty_state()
             self._on_guest_validation_changed()
@@ -859,6 +965,12 @@ class BillEditorPage(QtWidgets.QWidget):
                 self.guest_email_edit.text(),
             )
         )
+        warnings.extend(
+            validate_contact_and_email(
+                self.booker_contact_edit.text(),
+                self.booker_email_edit.text(),
+            )
+        )
         if warnings:
             self.guest_warn_lbl.setText("Note: " + "  |  ".join(warnings))
             self.guest_warn_lbl.setVisible(True)
@@ -877,6 +989,8 @@ class BillEditorPage(QtWidgets.QWidget):
             self.guest_email_edit.setText(customer.get("email", ""))
             self.guest_address_edit.setText(customer.get("address", ""))
             self.guest_state_edit.setText(customer.get("state", ""))
+            self.booker_contact_edit.setText(customer.get("booker_contact", ""))
+            self.booker_email_edit.setText(customer.get("booker_email", ""))
         finally:
             self._loading = False
         self._on_guest_validation_changed()
@@ -958,22 +1072,112 @@ class BillEditorPage(QtWidgets.QWidget):
         if self._bill_id is None and self.room_table.rowCount() == 1:
             ci_edit = self.room_table.cellWidget(0, 2)
             co_edit = self.room_table.cellWidget(0, 3)
+            d_spin = self.room_table.cellWidget(0, 4)
             if isinstance(ci_edit, QtWidgets.QDateTimeEdit) and isinstance(co_edit, QtWidgets.QDateTimeEdit):
-                ci_edit.setDateTime(self._default_checkin_qdt())
-                co_edit.setDateTime(self._default_checkout_qdt())
+                ci_qdt = self._default_checkin_qdt()
+                co_qdt = self._default_checkout_qdt()
+                self._loading = True
+                try:
+                    ci_edit.setDateTime(ci_qdt)
+                    co_edit.setDateTime(co_qdt)
+                    if isinstance(d_spin, QtWidgets.QDoubleSpinBox):
+                        days = calculate_stay_days(
+                            ci_qdt.toString("yyyy-MM-dd HH:mm"),
+                            co_qdt.toString("yyyy-MM-dd HH:mm"),
+                        )
+                        d_spin.setValue(float(days))
+                    self._auto_update_bed_amount(0)
+                finally:
+                    self._loading = False
+                if self._seasonal_tariffs:
+                    self._on_split_all_rooms_by_seasons(quiet=True)
+                self._recalculate_all()
         self._mark_dirty()
 
     def _on_apply_bill_dates_to_all(self) -> None:
         ci_qdt = self._default_checkin_qdt()
         co_qdt = self._default_checkout_qdt()
-        for r in range(self.room_table.rowCount()):
-            ci_edit = self.room_table.cellWidget(r, 2)
-            co_edit = self.room_table.cellWidget(r, 3)
-            if isinstance(ci_edit, QtWidgets.QDateTimeEdit) and isinstance(co_edit, QtWidgets.QDateTimeEdit):
-                ci_edit.setDateTime(ci_qdt)
-                co_edit.setDateTime(co_qdt)
+        self._loading = True
+        try:
+            for r in range(self.room_table.rowCount()):
+                ci_edit = self.room_table.cellWidget(r, 2)
+                co_edit = self.room_table.cellWidget(r, 3)
+                if isinstance(ci_edit, QtWidgets.QDateTimeEdit) and isinstance(co_edit, QtWidgets.QDateTimeEdit):
+                    ci_edit.setDateTime(ci_qdt)
+                    co_edit.setDateTime(co_qdt)
+                    days = calculate_stay_days(
+                        ci_qdt.toString("yyyy-MM-dd HH:mm"),
+                        co_qdt.toString("yyyy-MM-dd HH:mm"),
+                    )
+                    d_spin = self.room_table.cellWidget(r, 4)
+                    if isinstance(d_spin, QtWidgets.QDoubleSpinBox):
+                        d_spin.setValue(float(days))
+                    self._auto_update_bed_amount(r)
+        finally:
+            self._loading = False
+        if self._seasonal_tariffs:
+            self._on_split_all_rooms_by_seasons(quiet=True)
         self._recalculate_all()
         self._mark_dirty()
+
+    def _on_split_all_rooms_by_seasons(self, quiet: bool = False) -> None:
+        lines = self._collect_room_lines()
+        if not lines or not self._seasonal_tariffs:
+            return
+        new_lines: list[dict[str, Any]] = []
+        did_split = False
+        ci_time_def = str(self._settings.get("default_checkin_time", "12:00 PM"))
+        for line in lines:
+            rt_name = line["room_type"]
+            match = next((rt for rt in self._room_types if rt["name"] == rt_name), None)
+            base_rate = float(match.get("default_rate", line["rate"])) if match else float(line["rate"])
+            segs = split_stay_by_seasons(
+                room_type=rt_name,
+                hsn_code=line["hsn_code"],
+                checkin_datetime=line["checkin_datetime"],
+                checkout_datetime=line["checkout_datetime"],
+                seasonal_tariffs=self._seasonal_tariffs,
+                default_rate=base_rate,
+                default_checkin_time=ci_time_def,
+            )
+            if len(segs) > 1:
+                did_split = True
+                for seg_idx, seg in enumerate(segs):
+                    seg_copy = dict(line)
+                    seg_copy.update(seg)
+                    if seg_idx > 0:
+                        seg_copy["extra_bed_qty"] = 0
+                        seg_copy["extra_bed_amount"] = 0.0
+                    else:
+                        bed_rate = float(self._settings.get("extra_bed_rate", 0.0))
+                        per_night = bool(self._settings.get("extra_bed_per_night", 1))
+                        if bed_rate > 0 and seg_copy.get("extra_bed_qty", 0) > 0:
+                            seg_copy["extra_bed_amount"] = calculate_extra_bed_amount(
+                                seg_copy["extra_bed_qty"], seg["days"], bed_rate, per_night=per_night
+                            )
+                    new_lines.append(seg_copy)
+            else:
+                if len(segs) == 1 and any(
+                    str(t.get("room_type", "")).strip().lower() in (rt_name.strip().lower(), "", "*")
+                    for t in self._seasonal_tariffs
+                ):
+                    line_copy = dict(line)
+                    line_copy["rate"] = segs[0]["rate"]
+                    new_lines.append(line_copy)
+                else:
+                    new_lines.append(line)
+
+        if did_split or not quiet:
+            self._loading = True
+            try:
+                self.room_table.setRowCount(0)
+                for l in new_lines:
+                    self._add_room_row(line_data=l, mark_dirty=False)
+            finally:
+                self._loading = False
+            self._recalculate_all()
+            if did_split:
+                self._mark_dirty()
 
     def _on_add_multiple_rooms(self) -> None:
         count = self.multi_room_spin.value()
@@ -1081,10 +1285,17 @@ class BillEditorPage(QtWidgets.QWidget):
         rate_spin.setDecimals(2)
         rate_spin.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
         rate_spin.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
+        default_rt_rate = float(default_rt.get("default_rate", 0.0))
+        ci_iso = ci_edit.date().toString("yyyy-MM-dd")
+        seasonal_default = (
+            lookup_seasonal_rate(sel_name, ci_iso, self._seasonal_tariffs, default_rt_rate)
+            if self._seasonal_tariffs
+            else default_rt_rate
+        )
         rate_val = (
             float(line_data["rate"])
             if line_data and line_data.get("rate") is not None
-            else float(default_rt.get("default_rate", 0.0))
+            else seasonal_default
         )
         rate_spin.setValue(rate_val)
 
@@ -1196,10 +1407,13 @@ class BillEditorPage(QtWidgets.QWidget):
         if amt_spin.property("manual_override"):
             return
         bed_rate = float(self._settings.get("extra_bed_rate", 0.0))
+        per_night = bool(self._settings.get("extra_bed_per_night", 1))
         if qty_spin.value() == 0:
             calc = 0.0
         elif bed_rate > 0:
-            calc = round_money(qty_spin.value() * days_spin.value() * bed_rate)
+            calc = calculate_extra_bed_amount(
+                qty_spin.value(), days_spin.value(), bed_rate, per_night=per_night
+            )
         else:
             return
         amt_spin.blockSignals(True)
@@ -1217,10 +1431,16 @@ class BillEditorPage(QtWidgets.QWidget):
         if match:
             hsn_edit = self.room_table.cellWidget(row, 1)
             rate_spin = self.room_table.cellWidget(row, 5)
+            ci_edit = self.room_table.cellWidget(row, 2)
             if isinstance(hsn_edit, QtWidgets.QLineEdit):
                 hsn_edit.setText(match.get("hsn_code", "9963") or "9963")
             if isinstance(rate_spin, QtWidgets.QDoubleSpinBox):
-                rate_spin.setValue(float(match.get("default_rate", 0.0)))
+                base_r = float(match.get("default_rate", 0.0))
+                if self._seasonal_tariffs and isinstance(ci_edit, QtWidgets.QDateTimeEdit):
+                    base_r = lookup_seasonal_rate(
+                        name, ci_edit.date().toString("yyyy-MM-dd"), self._seasonal_tariffs, base_r
+                    )
+                rate_spin.setValue(base_r)
         self._recalculate_all()
         self._mark_dirty()
 
@@ -1248,6 +1468,8 @@ class BillEditorPage(QtWidgets.QWidget):
             days_spin.setValue(float(days))
             days_spin.blockSignals(False)
             self._auto_update_bed_amount(row)
+            if self._seasonal_tariffs:
+                self._on_split_all_rooms_by_seasons(quiet=True)
         self._recalculate_all()
         self._mark_dirty()
 
@@ -1430,6 +1652,10 @@ class BillEditorPage(QtWidgets.QWidget):
         amt_spin.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
         amt_spin.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
         amt_spin.setValue(float(pay_data.get("amount", 0.0)) if pay_data else 0.0)
+        amt_spin.setProperty("is_advance", 1 if (pay_data and pay_data.get("is_advance")) else 0)
+
+        ref_edit = QtWidgets.QLineEdit(str(pay_data.get("reference", "")) if pay_data else "", self)
+        ref_edit.setPlaceholderText("UTR / Ref / Advance")
 
         rcpt_btn = QtWidgets.QPushButton("Receipt PDF", self)
         rcpt_btn.setToolTip("Preview single-payment Receipt PDF")
@@ -1441,12 +1667,14 @@ class BillEditorPage(QtWidgets.QWidget):
         self.payment_table.setCellWidget(row, 0, date_edit)
         self.payment_table.setCellWidget(row, 1, type_combo)
         self.payment_table.setCellWidget(row, 2, amt_spin)
-        self.payment_table.setCellWidget(row, 3, rcpt_btn)
-        self.payment_table.setCellWidget(row, 4, rm_btn)
+        self.payment_table.setCellWidget(row, 3, ref_edit)
+        self.payment_table.setCellWidget(row, 4, rcpt_btn)
+        self.payment_table.setCellWidget(row, 5, rm_btn)
 
         date_edit.dateChanged.connect(lambda _d: self._mark_dirty())
         type_combo.currentTextChanged.connect(lambda _t: self._mark_dirty())
         amt_spin.valueChanged.connect(lambda _v: self._on_payment_changed())
+        ref_edit.textChanged.connect(lambda _t: self._mark_dirty())
         rcpt_btn.clicked.connect(lambda _c=False, w=rcpt_btn: self._preview_single_payment_receipt(w))
         rm_btn.clicked.connect(lambda _checked=False, w=rm_btn: self._remove_payment_row_by_widget(w))
 
@@ -1455,16 +1683,82 @@ class BillEditorPage(QtWidgets.QWidget):
         if mark_dirty:
             self._mark_dirty()
 
+    def _on_advance_fields_edited(self) -> None:
+        if self._loading:
+            return
+        self._sync_advance_payment_row()
+
+    def _sync_advance_payment_row(self) -> None:
+        adv_amt = self.advance_amount_spin.value()
+        adv_date = self.advance_date_edit.date().toString("yyyy-MM-dd")
+        adv_mode = self.advance_mode_combo.currentText()
+        adv_ref = self.advance_ref_edit.text().strip()
+
+        adv_row_idx = -1
+        for r in range(self.payment_table.rowCount()):
+            w = self.payment_table.cellWidget(r, 2)
+            if isinstance(w, QtWidgets.QDoubleSpinBox) and w.property("is_advance"):
+                adv_row_idx = r
+                break
+
+        if adv_amt <= 0.0001:
+            if adv_row_idx >= 0:
+                self.payment_table.removeRow(adv_row_idx)
+                self._sync_payment_empty_state()
+                self._recalculate_all()
+                self._mark_dirty()
+            return
+
+        if adv_row_idx < 0:
+            self._add_payment_row(
+                pay_data={
+                    "payment_date": adv_date,
+                    "payment_type": adv_mode,
+                    "amount": adv_amt,
+                    "reference": adv_ref,
+                    "is_advance": 1,
+                },
+                mark_dirty=True,
+            )
+            return
+
+        self._loading = True
+        try:
+            dw = self.payment_table.cellWidget(adv_row_idx, 0)
+            tw = self.payment_table.cellWidget(adv_row_idx, 1)
+            aw = self.payment_table.cellWidget(adv_row_idx, 2)
+            rw = self.payment_table.cellWidget(adv_row_idx, 3)
+            if isinstance(dw, QtWidgets.QDateEdit):
+                d = parse_iso_date(adv_date)
+                dw.setDate(QtCore.QDate(d.year, d.month, d.day))
+            if isinstance(tw, QtWidgets.QComboBox):
+                tw.setCurrentText(adv_mode)
+            if isinstance(aw, QtWidgets.QDoubleSpinBox):
+                aw.setValue(adv_amt)
+            if isinstance(rw, QtWidgets.QLineEdit):
+                rw.setText(adv_ref)
+        finally:
+            self._loading = False
+        self._sync_payment_empty_state()
+        self._recalculate_all()
+        self._mark_dirty()
+
     def _remove_payment_row_by_widget(self, btn: QtWidgets.QPushButton) -> None:
-        row = self._find_row_for_widget(self.payment_table, btn, 4)
+        row = self._find_row_for_widget(self.payment_table, btn, 5)
         if row >= 0:
+            aw = self.payment_table.cellWidget(row, 2)
+            is_adv = isinstance(aw, QtWidgets.QDoubleSpinBox) and aw.property("is_advance")
             self.payment_table.removeRow(row)
+            if is_adv:
+                self._loading = True
+                self.advance_amount_spin.setValue(0.0)
+                self._loading = False
             self._sync_payment_empty_state()
             self._recalculate_all()
             self._mark_dirty()
 
     def _preview_single_payment_receipt(self, btn: QtWidgets.QPushButton) -> None:
-        row = self._find_row_for_widget(self.payment_table, btn, 3)
+        row = self._find_row_for_widget(self.payment_table, btn, 4)
         if row < 0:
             return
         payload = self.build_bill_payload()
@@ -1574,10 +1868,13 @@ class BillEditorPage(QtWidgets.QWidget):
             date_edit = self.payment_table.cellWidget(r, 0)
             type_combo = self.payment_table.cellWidget(r, 1)
             amt_spin = self.payment_table.cellWidget(r, 2)
+            ref_edit = self.payment_table.cellWidget(r, 3)
             payments.append(
                 {
                     "payment_date": date_edit.date().toString("yyyy-MM-dd") if isinstance(date_edit, QtWidgets.QDateEdit) else date.today().strftime("%Y-%m-%d"),
                     "payment_type": type_combo.currentText() if isinstance(type_combo, QtWidgets.QComboBox) else "Cash",
+                    "reference": ref_edit.text().strip() if isinstance(ref_edit, QtWidgets.QLineEdit) else "",
+                    "is_advance": 1 if (isinstance(amt_spin, QtWidgets.QDoubleSpinBox) and amt_spin.property("is_advance")) else 0,
                     "amount": amt_spin.value() if isinstance(amt_spin, QtWidgets.QDoubleSpinBox) else 0.0,
                 }
             )
@@ -1673,6 +1970,8 @@ class BillEditorPage(QtWidgets.QWidget):
             "guest_email": self.guest_email_edit.text().strip(),
             "guest_address": self.guest_address_edit.text().strip(),
             "guest_state": self.guest_state_edit.text().strip(),
+            "booker_contact": self.booker_contact_edit.text().strip(),
+            "booker_email": self.booker_email_edit.text().strip(),
             "booking_source": self.booking_source_edit.text().strip(),
             "advance_note": self.advance_note_edit.text().strip(),
             "arrival_date": self.arrival_date_edit.date().toString("yyyy-MM-dd"),

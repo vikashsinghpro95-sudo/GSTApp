@@ -37,6 +37,7 @@ from app.utils import (
     format_display_date,
     format_display_datetime,
     format_inr,
+    format_terms_text,
 )
 
 # Color palette designed to look sharp in color AND crisp on B&W laser printers
@@ -807,32 +808,40 @@ def _build_payment_receipt_block(
     qr_img = _build_upi_qr_image(upi_id, payee, totals["balance_due"], size_pt=68.0)
 
     pay_width = usable_width - 108.0 if qr_img is not None else usable_width
-    pay_cols = [34, 96, pay_width - 34 - 96 - 118, 118]
+    pay_cols = [26, 68, 66, pay_width - 26 - 68 - 66 - 92, 92]
     pay_rows: list[list[Any]] = [
-        [Paragraph("PAYMENT RECEIPT", styles["box_head"]), "", "", ""],
+        [Paragraph("PAYMENT RECEIPT", styles["box_head"]), "", "", "", ""],
         [
             Paragraph("NO.", styles["th_center"]),
             Paragraph("Date", styles["th_center"]),
-            Paragraph("Payment Type", styles["th_left"]),
+            Paragraph("Mode", styles["th_left"]),
+            Paragraph("Reference", styles["th_left"]),
             Paragraph("Amount", styles["th_right"]),
         ],
     ]
 
     if payments:
         for idx, p in enumerate(payments, start=1):
+            ref_txt = str(p.get("reference") or "").strip()
+            if p.get("is_advance"):
+                ref_disp = f"Advance ({ref_txt})" if ref_txt else "Advance"
+            else:
+                ref_disp = ref_txt or "-"
             pay_rows.append(
                 [
                     Paragraph(str(idx), styles["td_center"]),
                     Paragraph(_esc(format_display_date(str(p.get("payment_date", "")))), styles["td_center"]),
                     Paragraph(_esc(p.get("payment_type", "Cash")), styles["td_left"]),
+                    Paragraph(_esc(ref_disp), styles["td_left"]),
                     Paragraph(f"₹ {format_inr(float(p.get('amount', 0.0)))}", styles["td_right"]),
                 ]
             )
     else:
-        pay_rows.append([Paragraph("No Payment Received...", styles["muted_center"]), "", "", ""])
+        pay_rows.append([Paragraph("No Payment Received...", styles["muted_center"]), "", "", "", ""])
 
     pay_rows.append(
         [
+            "",
             "",
             "",
             Paragraph("<b>Total Paid</b>", styles["td_right_bold"]),
@@ -841,6 +850,7 @@ def _build_payment_receipt_block(
     )
     pay_rows.append(
         [
+            "",
             "",
             "",
             Paragraph("<b>Balance</b>", styles["td_right_bold"]),
@@ -856,18 +866,18 @@ def _build_payment_receipt_block(
         ("BACKGROUND", (0, 0), (-1, 0), HEADER_BG),
         ("BACKGROUND", (0, 1), (-1, 1), ALT_ROW_BG),
         ("BACKGROUND", (0, -1), (-1, -1), HIGHLIGHT_BG),
-        ("SPAN", (0, -2), (1, -2)),
-        ("SPAN", (0, -1), (1, -1)),
+        ("SPAN", (0, -2), (2, -2)),
+        ("SPAN", (0, -1), (2, -1)),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 5),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-        ("TOPPADDING", (0, 0), (-1, -1), 3.5),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+        ("TOPPADDING", (0, 0), (-1, -1), 3.0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.0),
     ]
     if not payments:
         pay_style.append(("SPAN", (0, 2), (-1, 2)))
-        pay_style.append(("TOPPADDING", (0, 2), (-1, 2), 7))
-        pay_style.append(("BOTTOMPADDING", (0, 2), (-1, 2), 7))
+        pay_style.append(("TOPPADDING", (0, 2), (-1, 2), 6))
+        pay_style.append(("BOTTOMPADDING", (0, 2), (-1, 2), 6))
 
     pay_table.setStyle(TableStyle(pay_style))
 
@@ -1004,33 +1014,50 @@ def _build_classic_page1(
     story.append(header_table)
     story.append(Spacer(1, 6))
 
-    # 2. Guest Details (Left) & Invoice Details (Right)
+    # 2. Bill To (Company/Agent) + Lead Guest Details (Left) & Invoice Details (Right)
     left_w = usable_width * 0.54
     right_w = usable_width - left_w
 
+    company_txt = str(bill.get("guest_company") or "").strip() or "-"
+    co_gstin = str(bill.get("guest_gstin") or "").strip()
+    co_state = str(bill.get("guest_state") or "").strip()
+    gstin_state_disp = f"{co_gstin or '-'} ({co_state})" if co_state else (co_gstin or "-")
+    booker_parts = [p for p in [str(bill.get("booker_contact") or "").strip(), str(bill.get("booker_email") or "").strip()] if p]
+    booker_disp = " | ".join(booker_parts) or "-"
+    guest_parts = [p for p in [str(bill.get("guest_contact") or "").strip(), str(bill.get("guest_email") or "").strip()] if p]
+    guest_contact_disp = " | ".join(guest_parts) or "-"
+
     guest_rows = [
-        [Paragraph("Name", styles["label"]), _text_flowable(bill.get("guest_name", "-"), styles["value_bold"], left_w - 86, bold=True)],
-        [Paragraph("Guest GSTIN", styles["label"]), Paragraph(_esc(bill.get("guest_gstin") or "-"), styles["value"])],
-        [Paragraph("Company", styles["label"]), _text_flowable(bill.get("guest_company") or "-", styles["value"], left_w - 86)],
-        [Paragraph("Contact", styles["label"]), Paragraph(_esc(bill.get("guest_contact") or "-"), styles["value"])],
-        [Paragraph("Email", styles["label"]), Paragraph(_esc(bill.get("guest_email") or "-"), styles["value"])],
+        [Paragraph("<b>BILL TO (COMPANY / AGENT)</b>", styles["th_left"]), ""],
+        [Paragraph("Company", styles["label"]), _text_flowable(company_txt, styles["value_bold"], left_w - 86, bold=True)],
+        [Paragraph("GSTIN / State", styles["label"]), Paragraph(_esc(gstin_state_disp), styles["value"])],
+        [Paragraph("Booker", styles["label"]), _text_flowable(booker_disp, styles["value"], left_w - 86)],
     ]
-    addr_state = ", ".join(
-        p for p in [str(bill.get("guest_address") or "").strip(), str(bill.get("guest_state") or "").strip()] if p
-    )
-    if addr_state:
+    if str(bill.get("guest_address") or "").strip():
         guest_rows.append(
-            [Paragraph("Address", styles["label"]), _text_flowable(addr_state, styles["value"], left_w - 86)]
+            [Paragraph("Address", styles["label"]), _text_flowable(bill.get("guest_address"), styles["value"], left_w - 86)]
         )
-    guest_inner = Table(guest_rows, colWidths=[66, left_w - 78])
+    guest_rows.extend(
+        [
+            [Paragraph("<b>LEAD GUEST</b>", styles["th_left"]), ""],
+            [Paragraph("Guest Name", styles["label"]), _text_flowable(bill.get("guest_name", "-"), styles["value_bold"], left_w - 86, bold=True)],
+            [Paragraph("Guest Contact", styles["label"]), _text_flowable(guest_contact_disp, styles["value"], left_w - 86)],
+        ]
+    )
+    lead_hdr_idx = 5 if str(bill.get("guest_address") or "").strip() else 4
+    guest_inner = Table(guest_rows, colWidths=[68, left_w - 80])
     guest_inner.setStyle(
         TableStyle(
             [
+                ("SPAN", (0, 0), (1, 0)),
+                ("BACKGROUND", (0, 0), (1, 0), HEADER_BG),
+                ("SPAN", (0, lead_hdr_idx), (1, lead_hdr_idx)),
+                ("BACKGROUND", (0, lead_hdr_idx), (1, lead_hdr_idx), HEADER_BG),
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("LEFTPADDING", (0, 0), (-1, -1), 2),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 2),
-                ("TOPPADDING", (0, 0), (-1, -1), 1.5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5),
+                ("TOPPADDING", (0, 0), (-1, -1), 1.0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 1.0),
             ]
         )
     )
@@ -1437,22 +1464,46 @@ def _build_modern_page1(
 
     left_w = usable_width * 0.53
     right_w = usable_width - left_w
+    company_txt = str(bill.get("guest_company") or "").strip() or "-"
+    co_gstin = str(bill.get("guest_gstin") or "").strip()
+    co_state = str(bill.get("guest_state") or "").strip()
+    gstin_state_disp = f"{co_gstin or '-'} ({co_state})" if co_state else (co_gstin or "-")
+    booker_parts = [p for p in [str(bill.get("booker_contact") or "").strip(), str(bill.get("booker_email") or "").strip()] if p]
+    booker_disp = " | ".join(booker_parts) or "-"
+    guest_parts = [p for p in [str(bill.get("guest_contact") or "").strip(), str(bill.get("guest_email") or "").strip()] if p]
+    guest_contact_disp = " | ".join(guest_parts) or "-"
+
     guest_rows = [
-        [Paragraph("Guest Name", styles["label"]), _text_flowable(bill.get("guest_name", "-"), styles["value_bold"], left_w - 86, bold=True)],
-        [Paragraph("Company", styles["label"]), _text_flowable(bill.get("guest_company") or "-", styles["value"], left_w - 86)],
-        [Paragraph("Guest GSTIN", styles["label"]), Paragraph(_esc(bill.get("guest_gstin") or "-"), styles["value"])],
-        [Paragraph("Contact", styles["label"]), Paragraph(_esc(bill.get("guest_contact") or "-"), styles["value"])],
-        [Paragraph("Email", styles["label"]), Paragraph(_esc(bill.get("guest_email") or "-"), styles["value"])],
+        [Paragraph("<b>BILL TO (COMPANY / AGENT)</b>", styles["th_left"]), ""],
+        [Paragraph("Company", styles["label"]), _text_flowable(company_txt, styles["value_bold"], left_w - 86, bold=True)],
+        [Paragraph("GSTIN / State", styles["label"]), Paragraph(_esc(gstin_state_disp), styles["value"])],
+        [Paragraph("Booker", styles["label"]), _text_flowable(booker_disp, styles["value"], left_w - 86)],
     ]
+    if str(bill.get("guest_address") or "").strip():
+        guest_rows.append(
+            [Paragraph("Address", styles["label"]), _text_flowable(bill.get("guest_address"), styles["value"], left_w - 86)]
+        )
+    guest_rows.extend(
+        [
+            [Paragraph("<b>LEAD GUEST</b>", styles["th_left"]), ""],
+            [Paragraph("Guest Name", styles["label"]), _text_flowable(bill.get("guest_name", "-"), styles["value_bold"], left_w - 86, bold=True)],
+            [Paragraph("Guest Contact", styles["label"]), _text_flowable(guest_contact_disp, styles["value"], left_w - 86)],
+        ]
+    )
+    lead_hdr_idx = 5 if str(bill.get("guest_address") or "").strip() else 4
     guest_inner = Table(guest_rows, colWidths=[68, left_w - 82])
     guest_inner.setStyle(
         TableStyle(
             [
+                ("SPAN", (0, 0), (1, 0)),
+                ("BACKGROUND", (0, 0), (1, 0), HEADER_BG),
+                ("SPAN", (0, lead_hdr_idx), (1, lead_hdr_idx)),
+                ("BACKGROUND", (0, lead_hdr_idx), (1, lead_hdr_idx), HEADER_BG),
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("LEFTPADDING", (0, 0), (-1, -1), 2),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 2),
-                ("TOPPADDING", (0, 0), (-1, -1), 1.5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5),
+                ("TOPPADDING", (0, 0), (-1, -1), 1.0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 1.0),
             ]
         )
     )
@@ -1749,7 +1800,7 @@ def generate_booking_voucher_pdf(
     terms_mode = str(settings.get("terms_mode", "auto") or "auto").strip().lower()
     if terms_mode not in ("auto", "separate", "none"):
         terms_mode = "auto"
-    raw_terms = str(settings.get("terms_policy", "") or "")
+    raw_terms = format_terms_text(str(settings.get("terms_policy", "") or ""), settings)
 
     if terms_mode == "separate":
         story.append(PageBreak())
@@ -1826,7 +1877,7 @@ def generate_booking_voucher_qt_pdf(
     hotel_name = escape(str(settings.get("hotel_name", "Hotel")))
     inv_no = escape(str(bill.get("invoice_no", "")))
     guest_name = escape(str(bill.get("guest_name", "")))
-    raw_terms = str(settings.get("terms_policy", "") or "")
+    raw_terms = format_terms_text(str(settings.get("terms_policy", "") or ""), settings)
     terms_mode = str(settings.get("terms_mode", "auto") or "auto").strip().lower()
     if terms_mode not in ("auto", "separate", "none"):
         terms_mode = "auto"
@@ -1936,12 +1987,19 @@ def generate_payment_receipt_pdf(
 
     amt = float(payment.get("amount", 0.0))
     receipt_no = f"{bill.get('invoice_no', '')}-R{payment_index}"
+    ref_val = str(payment.get("reference") or "").strip()
+    if payment.get("is_advance"):
+        ref_disp = f"Advance ({ref_val})" if ref_val else "Advance"
+    else:
+        ref_disp = ref_val or "-"
     body_rows = [
         [Paragraph("Receipt No", styles["label"]), Paragraph(_esc(receipt_no), styles["value_bold"])],
         [Paragraph("Invoice No", styles["label"]), Paragraph(_esc(bill.get("invoice_no", "")), styles["value_bold"])],
-        [Paragraph("Received From", styles["label"]), _text_flowable(bill.get("guest_name", "-"), styles["value_bold"], usable_width - 140, bold=True)],
+        [Paragraph("Received From", styles["label"]), _text_flowable(bill.get("guest_company") or bill.get("guest_name", "-"), styles["value_bold"], usable_width - 140, bold=True)],
+        [Paragraph("Lead Guest", styles["label"]), _text_flowable(bill.get("guest_name", "-"), styles["value"], usable_width - 140)],
         [Paragraph("Payment Date", styles["label"]), Paragraph(_esc(format_display_date(str(payment.get("payment_date", "")))), styles["value"])],
         [Paragraph("Payment Mode", styles["label"]), Paragraph(_esc(payment.get("payment_type", "Cash")), styles["value"])],
+        [Paragraph("Reference", styles["label"]), Paragraph(_esc(ref_disp), styles["value"])],
         [Paragraph("Amount Received", styles["label"]), Paragraph(f"<b>₹ {format_inr(amt)}</b>", styles["value_bold"])],
         [Paragraph("Amount in Words", styles["label"]), Paragraph(_esc(amount_in_words_indian(amt)), styles["words"])],
         [Paragraph("Invoice Grand Total", styles["label"]), Paragraph(f"₹ {format_inr(float(bill.get('grand_total', 0.0)))}", styles["value"])],
@@ -1953,7 +2011,7 @@ def generate_payment_receipt_pdf(
             [
                 ("BOX", (0, 0), (-1, -1), 0.75, BORDER_STRONG),
                 ("INNERGRID", (0, 0), (-1, -1), 0.4, BORDER_COLOR),
-                ("BACKGROUND", (0, 5), (-1, 5), HEADER_BG),
+                ("BACKGROUND", (0, 7), (-1, 7), HEADER_BG),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("LEFTPADDING", (0, 0), (-1, -1), 8),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 8),

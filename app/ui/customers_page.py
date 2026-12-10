@@ -46,9 +46,13 @@ class CustomerDialog(QtWidgets.QDialog):
         self.gstin_edit.setPlaceholderText("e.g. 27ABCDE1234F1Z5")
         self.gstin_edit.textChanged.connect(self._on_gstin_changed)
         self.contact_edit = QtWidgets.QLineEdit(self)
-        self.contact_edit.setPlaceholderText("Phone / Mobile number")
+        self.contact_edit.setPlaceholderText("Guest phone / mobile")
         self.email_edit = QtWidgets.QLineEdit(self)
         self.email_edit.setPlaceholderText("guest@example.com")
+        self.booker_contact_edit = QtWidgets.QLineEdit(self)
+        self.booker_contact_edit.setPlaceholderText("Booker / Agent phone (if different)")
+        self.booker_email_edit = QtWidgets.QLineEdit(self)
+        self.booker_email_edit.setPlaceholderText("Booker / Agent email (optional)")
         self.address_edit = QtWidgets.QLineEdit(self)
         self.address_edit.setPlaceholderText("Street / City (optional)")
         self.state_edit = QtWidgets.QLineEdit(self)
@@ -60,14 +64,18 @@ class CustomerDialog(QtWidgets.QDialog):
             self.gstin_edit.setText(customer.get("gstin", ""))
             self.contact_edit.setText(customer.get("contact", ""))
             self.email_edit.setText(customer.get("email", ""))
+            self.booker_contact_edit.setText(customer.get("booker_contact", ""))
+            self.booker_email_edit.setText(customer.get("booker_email", ""))
             self.address_edit.setText(customer.get("address", ""))
             self.state_edit.setText(customer.get("state", ""))
 
-        form.addRow("Guest Name *", self.name_edit)
-        form.addRow("Company", self.company_edit)
-        form.addRow("Guest GSTIN", self.gstin_edit)
-        form.addRow("Contact", self.contact_edit)
-        form.addRow("Email", self.email_edit)
+        form.addRow("Lead Guest Name *", self.name_edit)
+        form.addRow("Company / Agent", self.company_edit)
+        form.addRow("Company GSTIN", self.gstin_edit)
+        form.addRow("Guest Contact", self.contact_edit)
+        form.addRow("Guest Email", self.email_edit)
+        form.addRow("Booker Contact", self.booker_contact_edit)
+        form.addRow("Booker Email", self.booker_email_edit)
         form.addRow("Address", self.address_edit)
         form.addRow("State", self.state_edit)
         layout.addLayout(form)
@@ -102,6 +110,8 @@ class CustomerDialog(QtWidgets.QDialog):
             "gstin": self.gstin_edit.text().strip().upper(),
             "contact": self.contact_edit.text().strip(),
             "email": self.email_edit.text().strip(),
+            "booker_contact": self.booker_contact_edit.text().strip(),
+            "booker_email": self.booker_email_edit.text().strip(),
             "address": self.address_edit.text().strip(),
             "state": self.state_edit.text().strip(),
         }

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 from logging.handlers import RotatingFileHandler
+import os
 import sys
+import tempfile
 import traceback
 from pathlib import Path
 
@@ -12,8 +14,31 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from app.db import Database, find_latest_backup
 from app.paths import get_app_data_dir, get_backups_dir, get_db_path, get_logs_dir, get_resource_path
+from app.pdf_generator import generate_booking_voucher_pdf
 from app.ui.main_window import MainWindow
 from app.ui.theme import apply_app_theme
+
+
+def run_smoke_test() -> int:
+    """Offline headless startup check used by CI on built executables."""
+    if not os.environ.get("QT_QPA_PLATFORM"):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+    apply_app_theme(app)
+    with tempfile.TemporaryDirectory(prefix="hb_smoke_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        db = Database(db_path=tmp / "smoke.db", backups_dir=tmp / "backups")
+        db.load_sample_data(include_sample_bills=True)
+        win = MainWindow(db, actor_role="Owner")
+        bills = db.list_bills()
+        if bills:
+            bill = db.get_bill(int(bills[0]["id"]))
+            if bill:
+                generate_booking_voucher_pdf(bill, db.get_settings(), tmp / "smoke.pdf")
+        app.processEvents()
+        win.close()
+    print("HotelBilling smoke test passed.")
+    return 0
 
 
 def setup_logging() -> Path:
@@ -95,6 +120,9 @@ def check_restore_missing_database(
 
 
 def main() -> int:
+    if "--smoke-test" in sys.argv:
+        return run_smoke_test()
+
     log_path = setup_logging()
     logger = logging.getLogger("HotelBilling")
 

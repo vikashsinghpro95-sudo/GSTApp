@@ -477,3 +477,65 @@ def test_terms_mode_auto_separate_none_and_45_rooms(tmp_path: Path) -> None:
     assert doc.load(str(p_big)) == QtPdf.QPdfDocument.Error.None_
     assert doc.pageCount() >= 2
     doc.close()
+
+
+def test_voucher_terms_placeholder_bill_to_lead_guest_and_smoke_test(tmp_path: Path) -> None:
+    import main as app_main
+
+    assert app_main.run_smoke_test() == 0
+
+    db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+    s = db.get_settings()
+    s["hotel_name"] = "Desert Camp Retreat"
+    s["gst_enabled"] = 0
+    s["terms_policy"] = "1. {gst_note}\n2. Check-in {checkin_time}."
+    db.save_settings(s)
+
+    bid = db.save_bill(
+        {
+            "invoice_no": "037-00200",
+            "guest_name": "Lead Guest Singh",
+            "guest_contact": "9810010010",
+            "guest_company": "Wanderlust Agencies",
+            "guest_gstin": "08AAPFU0939F1ZV",
+            "guest_state": "Rajasthan",
+            "booker_contact": "9820020020",
+            "booker_email": "desk@wanderlust.in",
+            "arrival_date": "2026-12-09",
+            "departure_date": "2026-12-10",
+            "room_lines": [
+                {
+                    "room_type": "Camp Tent",
+                    "hsn_code": "9963",
+                    "checkin_datetime": "2026-12-09 12:00",
+                    "checkout_datetime": "2026-12-10 10:00",
+                    "days": 1,
+                    "rate": 4000.0,
+                }
+            ],
+            "payments": [
+                {
+                    "payment_date": "2026-12-01",
+                    "payment_type": "Bank",
+                    "reference": "NEFT-8812",
+                    "is_advance": 1,
+                    "amount": 1500.0,
+                }
+            ],
+        }
+    )
+    bill = db.get_bill(bid)
+    assert bill is not None
+    pdf_p = tmp_path / "camp_voucher.pdf"
+    generate_booking_voucher_pdf(bill, db.get_settings(), pdf_p)
+    doc = QtPdf.QPdfDocument()
+    assert doc.load(str(pdf_p)) == QtPdf.QPdfDocument.Error.None_
+    assert doc.pageCount() == 1
+    doc.close()
+
+    # Payment receipt with advance & reference renders clean 1-page PDF
+    rcpt_p = tmp_path / "adv_receipt.pdf"
+    generate_payment_receipt_pdf(bill, bill["payments"][0], 1, db.get_settings(), rcpt_p)
+    assert doc.load(str(rcpt_p)) == QtPdf.QPdfDocument.Error.None_
+    assert doc.pageCount() == 1
+    doc.close()

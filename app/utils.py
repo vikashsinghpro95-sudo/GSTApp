@@ -538,3 +538,161 @@ def calculate_bill_totals(
         "total_paid": float(total_paid),
         "balance_due": float(balance_due),
     }
+
+
+def calculate_extra_bed_amount(
+    qty: int,
+    days: float,
+    rate: float,
+    per_night: bool = True,
+) -> float:
+    """Calculate extra bed charge cleanly with Decimal ROUND_HALF_UP."""
+    q = max(0, int(qty))
+    r = max(Decimal("0"), _dec(rate))
+    if q == 0 or r == 0:
+        return 0.0
+    if per_night:
+        d = max(Decimal("0"), _dec(days))
+        return float(_round_dec(Decimal(q) * d * r))
+    return float(_round_dec(Decimal(q) * r))
+
+
+def format_terms_text(raw_terms: str, settings: Mapping[str, Any]) -> str:
+    """Resolve dynamic placeholders such as {gst_note} in Terms & Policy text."""
+    text = raw_terms or ""
+    if "{" not in text:
+        return text
+
+    gst_on = bool(settings.get("gst_enabled", 1))
+    use_slabs = bool(settings.get("use_tariff_slabs", 0))
+    cgst = float(settings.get("cgst_rate", 2.5))
+    sgst = float(settings.get("sgst_rate", 2.5))
+    total_gst = cgst + sgst
+
+    if not gst_on:
+        gst_note = "Taxes: No GST charged (exempted / non-GST billing)."
+    elif use_slabs:
+        gst_note = "Taxes: GST is applied as per room tariff slabs under prevailing government tax regulations."
+    else:
+        gst_note = (
+            f"Taxes: GST @ {total_gst:g}% (CGST {cgst:g}% + SGST {sgst:g}%) "
+            "applies as per prevailing government tax regulations."
+        )
+
+    replacements = {
+        "gst_note": gst_note,
+        "hotel_name": str(settings.get("hotel_name", "")).strip() or "Hotel",
+        "checkin_time": str(settings.get("default_checkin_time", "12:00 PM")).strip() or "12:00 PM",
+        "checkout_time": str(settings.get("default_checkout_time", "10:00 AM")).strip() or "10:00 AM",
+        "cgst_rate": f"{cgst:g}%",
+        "sgst_rate": f"{sgst:g}%",
+        "gst_rate": f"{total_gst:g}%",
+        "extra_bed_rate": format_inr(float(settings.get("extra_bed_rate", 0.0))),
+    }
+
+    def _sub(match: re.Match[str]) -> str:
+        key = match.group(1)
+        return replacements.get(key, match.group(0))
+
+    return re.sub(r"\{([a-zA-Z0-9_]+)\}", _sub, text)
+
+
+def lookup_seasonal_rate(
+    room_type: str,
+    target_date_iso: str,
+    seasonal_tariffs: Iterable[Mapping[str, Any]],
+    default_rate: float,
+) -> float:
+    """Return nightly rate from seasonal_tariffs for target_date_iso, else default_rate."""
+    rt_norm = (room_type or "").strip().lower()
+    d_str = (target_date_iso or "")[:10]
+    if not d_str:
+        return float(default_rate)
+
+    wildcard_rate: float | None = None
+    for row in seasonal_tariffs:
+        start_d = str(row.get("start_date", ""))[:10]
+        end_d = str(row.get("end_date", ""))[:10]
+        if not start_d or not end_d or not (start_d <= d_str <= end_d):
+            continue
+        row_rt = str(row.get("room_type", "")).strip().lower()
+        rate = max(0.0, float(row.get("nightly_rate", default_rate)))
+        if row_rt == rt_norm and rt_norm:
+            return rate
+        if row_rt in ("", "*") and wildcard_rate is None:
+            wildcard_rate = rate
+
+    return wildcard_rate if wildcard_rate is not None else float(default_rate)
+
+
+def split_stay_by_seasons(
+    room_type: str,
+    hsn_code: str,
+    checkin_datetime: str,
+    checkout_datetime: str,
+    seasonal_tariffs: Iterable[Mapping[str, Any]],
+    default_rate: float,
+    default_checkin_time: str = "12:00 PM",
+) -> list[dict[str, Any]]:
+    """Split a stay into contiguous room lines if nightly seasonal rates differ across dates."""
+    tariffs = list(seasonal_tariffs)
+    ci_dt = parse_iso_datetime(checkin_datetime)
+    co_dt = parse_iso_datetime(checkout_datetime)
+    ci_date = ci_dt.date()
+    co_date = co_dt.date()
+    nights = (co_date - ci_date).days
+
+    if nights <= 1 or not tariffs:
+        rate = lookup_seasonal_rate(room_type, ci_date.isoformat(), tariffs, default_rate)
+        return [
+            {
+                "room_type": room_type,
+                "hsn_code": hsn_code,
+                "checkin_datetime": checkin_datetime,
+                "checkout_datetime": checkout_datetime,
+                "days": float(calculate_stay_days(checkin_datetime, checkout_datetime)),
+                "rate": rate,
+            }
+        ]
+
+    from datetime import timedelta
+
+    ci_h, ci_m = parse_time_12h(default_checkin_time)
+    co_time_str = co_dt.strftime("%H:%M")
+
+    # Determine rate per night
+    night_rates: list[tuple[date, float]] = []
+    for offset in range(nights):
+        d = ci_date + timedelta(days=offset)
+        r = lookup_seasonal_rate(room_type, d.isoformat(), tariffs, default_rate)
+        night_rates.append((d, r))
+
+    segments: list[dict[str, Any]] = []
+    seg_start_d, seg_rate = night_rates[0]
+    seg_count = 1
+
+    def _flush(start_d: date, count: int, rate: float, is_first: bool, is_last: bool) -> dict[str, Any]:
+        end_d = start_d + timedelta(days=count)
+        start_str = checkin_datetime if is_first else f"{start_d.isoformat()} {ci_h:02d}:{ci_m:02d}"
+        end_str = checkout_datetime if is_last else f"{end_d.isoformat()} {co_time_str}"
+        return {
+            "room_type": room_type,
+            "hsn_code": hsn_code,
+            "checkin_datetime": start_str,
+            "checkout_datetime": end_str,
+            "days": float(count),
+            "rate": rate,
+        }
+
+    for idx in range(1, len(night_rates)):
+        d, r = night_rates[idx]
+        if abs(r - seg_rate) < 0.0001:
+            seg_count += 1
+        else:
+            segments.append(_flush(seg_start_d, seg_count, seg_rate, len(segments) == 0, False))
+            seg_start_d = d
+            seg_rate = r
+            seg_count = 1
+
+    segments.append(_flush(seg_start_d, seg_count, seg_rate, len(segments) == 0, True))
+    return segments

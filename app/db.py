@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import hmac
 import json
 import os
+import platform
 import sqlite3
+import zipfile
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
-from app.paths import get_backups_dir, get_db_path
+from app import __version__
+from app.paths import get_backups_dir, get_db_path, get_logs_dir
 from app.utils import (
     BILL_STATUSES,
     DEFAULT_CANCELLATION_TIERS,
@@ -28,7 +32,7 @@ from app.utils import (
 )
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 DEFAULT_TERMS_POLICY = """1. Standard Check-In time is 12:00 PM and Check-Out time is 10:00 AM.
 2. Early check-in and late check-out are subject to room availability and additional charges may apply.
@@ -157,6 +161,7 @@ class Database:
                 (4, self._migrate_v4),
                 (5, self._migrate_v5),
                 (6, self._migrate_v6),
+                (7, self._migrate_v7),
             ]
             pending = [(v, fn) for v, fn in migrations if v > current]
 
@@ -459,6 +464,50 @@ class Database:
         if "terms_mode" not in s_cols:
             conn.execute("ALTER TABLE settings ADD COLUMN terms_mode TEXT NOT NULL DEFAULT 'auto'")
 
+    def _migrate_v7(self, conn: sqlite3.Connection) -> None:
+        """Add extra_bed_per_night, booker contact/email, payment references, and seasonal_tariffs."""
+        s_cols = {row["name"] for row in conn.execute("PRAGMA table_info(settings)").fetchall()}
+        if "extra_bed_per_night" not in s_cols:
+            conn.execute("ALTER TABLE settings ADD COLUMN extra_bed_per_night INTEGER NOT NULL DEFAULT 1")
+
+        c_cols = {row["name"] for row in conn.execute("PRAGMA table_info(customers)").fetchall()}
+        for col_name, col_def in [
+            ("booker_contact", "TEXT NOT NULL DEFAULT ''"),
+            ("booker_email", "TEXT NOT NULL DEFAULT ''"),
+        ]:
+            if col_name not in c_cols:
+                conn.execute(f"ALTER TABLE customers ADD COLUMN {col_name} {col_def}")
+
+        b_cols = {row["name"] for row in conn.execute("PRAGMA table_info(bills)").fetchall()}
+        for col_name, col_def in [
+            ("booker_contact", "TEXT NOT NULL DEFAULT ''"),
+            ("booker_email", "TEXT NOT NULL DEFAULT ''"),
+        ]:
+            if col_name not in b_cols:
+                conn.execute(f"ALTER TABLE bills ADD COLUMN {col_name} {col_def}")
+
+        bp_cols = {row["name"] for row in conn.execute("PRAGMA table_info(bill_payments)").fetchall()}
+        for col_name, col_def in [
+            ("reference", "TEXT NOT NULL DEFAULT ''"),
+            ("is_advance", "INTEGER NOT NULL DEFAULT 0"),
+        ]:
+            if col_name not in bp_cols:
+                conn.execute(f"ALTER TABLE bill_payments ADD COLUMN {col_name} {col_def}")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS seasonal_tariffs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                season_name TEXT NOT NULL DEFAULT '',
+                room_type TEXT NOT NULL,
+                start_date TEXT NOT NULL,
+                end_date TEXT NOT NULL,
+                nightly_rate REAL NOT NULL DEFAULT 0.0,
+                sort_order INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+
     # ------------------------------------------------------------------
     # Backups (Daily, Close, Secondary Mirror, Export/Import, Integrity Check)
     # ------------------------------------------------------------------
@@ -744,6 +793,7 @@ class Database:
                     upi_payee_name = ?,
                     setup_completed = ?,
                     extra_bed_rate = ?,
+                    extra_bed_per_night = ?,
                     use_tariff_slabs = ?,
                     round_off_enabled = ?,
                     gst_slabs_json = ?,
@@ -785,6 +835,7 @@ class Database:
                     str(data.get("upi_payee_name", "")).strip(),
                     1 if data.get("setup_completed", 1) else 0,
                     max(0.0, float(data.get("extra_bed_rate", 0.0))),
+                    1 if data.get("extra_bed_per_night", cur_row.get("extra_bed_per_night", 1)) else 0,
                     1 if data.get("use_tariff_slabs", 0) else 0,
                     1 if data.get("round_off_enabled", 0) else 0,
                     gst_slabs_json,
@@ -952,6 +1003,188 @@ class Database:
                 )
             conn.commit()
 
+    def list_seasonal_tariffs(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM seasonal_tariffs ORDER BY sort_order ASC, start_date ASC, id ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def replace_seasonal_tariffs(self, items: list[dict[str, Any]]) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM seasonal_tariffs")
+            for idx, item in enumerate(items):
+                rt = str(item.get("room_type", "")).strip()
+                start_d = str(item.get("start_date", "")).strip()[:10]
+                end_d = str(item.get("end_date", "")).strip()[:10]
+                if not rt or not start_d or not end_d:
+                    continue
+                if end_d < start_d:
+                    start_d, end_d = end_d, start_d
+                conn.execute(
+                    """
+                    INSERT INTO seasonal_tariffs (
+                        season_name, room_type, start_date, end_date, nightly_rate, sort_order
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(item.get("season_name", "")).strip() or "Season",
+                        rt,
+                        start_d,
+                        end_d,
+                        max(0.0, float(item.get("nightly_rate", 0.0))),
+                        idx,
+                    ),
+                )
+
+    def export_settings_profile(self, dest_path: Path | str) -> Path:
+        """Export hotel settings, room types, meal plans, and seasonal tariffs as JSON (no bills/PINs)."""
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        s = self.get_settings()
+        logo_bytes = s.get("logo_data")
+        sig_bytes = s.get("signature_data")
+        profile_settings = {
+            "hotel_name": s.get("hotel_name", ""),
+            "logo_filename": s.get("logo_filename", ""),
+            "logo_data_b64": base64.b64encode(logo_bytes).decode("ascii") if logo_bytes else "",
+            "address": s.get("address", ""),
+            "phones": s.get("phones", ""),
+            "email": s.get("email", ""),
+            "website": s.get("website", ""),
+            "gstin": s.get("gstin", ""),
+            "hsn_code": s.get("hsn_code", "9963"),
+            "gst_enabled": int(s.get("gst_enabled", 1)),
+            "cgst_rate": float(s.get("cgst_rate", 2.5)),
+            "sgst_rate": float(s.get("sgst_rate", 2.5)),
+            "invoice_prefix": s.get("invoice_prefix", "037-"),
+            "invoice_padding": int(s.get("invoice_padding", 5)),
+            "default_checkin_time": s.get("default_checkin_time", "12:00 PM"),
+            "default_checkout_time": s.get("default_checkout_time", "10:00 AM"),
+            "terms_policy": s.get("terms_policy", ""),
+            "terms_mode": s.get("terms_mode", "auto"),
+            "pdf_layout": s.get("pdf_layout", "classic"),
+            "footer_text": s.get("footer_text", "E. & O.E."),
+            "signature_filename": s.get("signature_filename", ""),
+            "signature_data_b64": base64.b64encode(sig_bytes).decode("ascii") if sig_bytes else "",
+            "upi_id": s.get("upi_id", ""),
+            "upi_payee_name": s.get("upi_payee_name", ""),
+            "extra_bed_rate": float(s.get("extra_bed_rate", 0.0)),
+            "extra_bed_per_night": int(s.get("extra_bed_per_night", 1)),
+            "use_tariff_slabs": int(s.get("use_tariff_slabs", 0)),
+            "round_off_enabled": int(s.get("round_off_enabled", 0)),
+            "gst_slabs": s.get("gst_slabs", []),
+            "cancellation_tiers": s.get("cancellation_tiers", []),
+            "fy_numbering_enabled": int(s.get("fy_numbering_enabled", 0)),
+        }
+        payload = {
+            "profile_format": "hotelbilling_settings_v1",
+            "app_version": __version__,
+            "exported_at": _now_iso(),
+            "settings": profile_settings,
+            "room_types": [
+                {
+                    "name": r["name"],
+                    "default_rate": float(r["default_rate"]),
+                    "hsn_code": r["hsn_code"],
+                }
+                for r in self.list_room_types()
+            ],
+            "meal_plans": [m["name"] for m in self.list_meal_plans()],
+            "seasonal_tariffs": [
+                {
+                    "season_name": t["season_name"],
+                    "room_type": t["room_type"],
+                    "start_date": t["start_date"],
+                    "end_date": t["end_date"],
+                    "nightly_rate": float(t["nightly_rate"]),
+                }
+                for t in self.list_seasonal_tariffs()
+            ],
+        }
+        dest.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        return dest
+
+    def import_settings_profile(self, src_path: Path | str, actor_role: str = "Owner") -> None:
+        """Import a JSON settings profile exported by export_settings_profile (preserves bills & PINs)."""
+        src = Path(src_path)
+        raw = json.loads(src.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("profile_format") != "hotelbilling_settings_v1":
+            raise ValueError("Invalid settings profile JSON file.")
+        prof = dict(raw.get("settings") or {})
+        logo_b64 = str(prof.pop("logo_data_b64", "") or "")
+        sig_b64 = str(prof.pop("signature_data_b64", "") or "")
+        if logo_b64:
+            prof["logo_data"] = base64.b64decode(logo_b64)
+        if sig_b64:
+            prof["signature_data"] = base64.b64decode(sig_b64)
+
+        cur = self.get_settings()
+        merged = {**cur, **prof, "setup_completed": 1}
+        # Preserve local PIN credentials & backup location
+        merged["pin_enabled"] = cur.get("pin_enabled", 0)
+        merged["owner_pin_hash"] = cur.get("owner_pin_hash", "")
+        merged["staff_pin_hash"] = cur.get("staff_pin_hash", "")
+        merged["secondary_backup_dir"] = cur.get("secondary_backup_dir", "")
+        self.save_settings(merged, actor_role=actor_role)
+        if isinstance(raw.get("room_types"), list):
+            self.replace_room_types(raw["room_types"])
+        if isinstance(raw.get("meal_plans"), list):
+            self.replace_meal_plans([str(x) for x in raw["meal_plans"]])
+        if isinstance(raw.get("seasonal_tariffs"), list):
+            self.replace_seasonal_tariffs(raw["seasonal_tariffs"])
+        self.log_audit(actor_role, "import_settings_profile", "settings", "1", f"Imported setup profile from {src.name}")
+
+    def export_diagnostics_zip(
+        self,
+        dest_path: Path | str,
+        logs_dir: Path | None = None,
+    ) -> Path:
+        """Create a support diagnostics ZIP containing logs and sanitized settings (no bills/customers/PINs)."""
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        logs_root = logs_dir or get_logs_dir()
+
+        s = self.get_settings()
+        sanitized = {
+            k: v
+            for k, v in s.items()
+            if k not in ("owner_pin_hash", "staff_pin_hash", "logo_data", "signature_data")
+        }
+        sanitized["has_logo"] = bool(s.get("logo_data"))
+        sanitized["has_signature"] = bool(s.get("signature_data"))
+
+        with self.connect() as conn:
+            ver = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()[0]
+            bills_cnt = conn.execute("SELECT COUNT(*) FROM bills").fetchone()[0]
+            cust_cnt = conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
+
+        summary_txt = "\n".join(
+            [
+                f"HotelBilling Version: {__version__}",
+                f"Exported At: {_now_iso()}",
+                f"Platform: {platform.platform()}",
+                f"Python: {platform.python_version()}",
+                f"Database Path: {self.db_path}",
+                f"Schema Version: {ver}",
+                f"Bills Count (aggregate only): {bills_cnt}",
+                f"Customers Count (aggregate only): {cust_cnt}",
+                f"Last Integrity Check: {s.get('last_integrity_check', '')} ({s.get('last_integrity_status', '')})",
+            ]
+        )
+
+        with zipfile.ZipFile(str(dest), "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("diagnostics_summary.txt", summary_txt)
+            zf.writestr(
+                "settings_sanitized.json",
+                json.dumps(sanitized, indent=2, ensure_ascii=False, default=str),
+            )
+            if logs_root.exists():
+                for p in sorted(logs_root.glob("app.log*")):
+                    if p.is_file():
+                        zf.write(str(p), arcname=f"logs/{p.name}")
+        return dest
+
     # ------------------------------------------------------------------
     # Customers
     # ------------------------------------------------------------------
@@ -970,14 +1203,16 @@ class Database:
                     ? = '%%'
                     OR LOWER(c.name) LIKE ?
                     OR LOWER(c.contact) LIKE ?
+                    OR LOWER(c.booker_contact) LIKE ?
                     OR LOWER(c.company) LIKE ?
                     OR LOWER(c.gstin) LIKE ?
                     OR LOWER(c.email) LIKE ?
+                    OR LOWER(c.booker_email) LIKE ?
                 )
                 GROUP BY c.id
                 ORDER BY LOWER(c.name) ASC, c.id DESC
                 """,
-                (q, q, q, q, q, q),
+                (q, q, q, q, q, q, q, q),
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -989,12 +1224,13 @@ class Database:
                 SELECT * FROM customers
                 WHERE LOWER(name) LIKE ?
                    OR LOWER(contact) LIKE ?
+                   OR LOWER(booker_contact) LIKE ?
                    OR LOWER(company) LIKE ?
                    OR LOWER(gstin) LIKE ?
                 ORDER BY updated_at DESC, LOWER(name) ASC
                 LIMIT ?
                 """,
-                (q, q, q, q, limit),
+                (q, q, q, q, q, limit),
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -1014,6 +1250,8 @@ class Database:
         email = str(data.get("email", "")).strip()
         address = str(data.get("address", "")).strip()
         state = str(data.get("state", "")).strip()
+        booker_contact = str(data.get("booker_contact", "")).strip()
+        booker_email = str(data.get("booker_email", "")).strip()
 
         with self.connect() as conn:
             if customer_id is not None:
@@ -1021,19 +1259,22 @@ class Database:
                     """
                     UPDATE customers SET
                         name = ?, gstin = ?, company = ?, contact = ?, email = ?,
+                        booker_contact = ?, booker_email = ?,
                         address = ?, state = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (name, gstin, company, contact, email, address, state, now, customer_id),
+                    (name, gstin, company, contact, email, booker_contact, booker_email, address, state, now, customer_id),
                 )
                 return customer_id
 
             cur = conn.execute(
                 """
-                INSERT INTO customers (name, gstin, company, contact, email, address, state, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO customers (
+                    name, gstin, company, contact, email,
+                    booker_contact, booker_email, address, state, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (name, gstin, company, contact, email, address, state, now, now),
+                (name, gstin, company, contact, email, booker_contact, booker_email, address, state, now, now),
             )
             return int(cur.lastrowid)
 
@@ -1075,7 +1316,7 @@ class Database:
                 row = conn.execute("SELECT * FROM customers WHERE id = ?", (mid,)).fetchone()
                 if not row:
                     continue
-                for field in ("gstin", "company", "contact", "email", "address", "state"):
+                for field in ("gstin", "company", "contact", "email", "booker_contact", "booker_email", "address", "state"):
                     if not (merged.get(field) or "").strip() and (row[field] or "").strip():
                         merged[field] = row[field]
                 conn.execute("UPDATE bills SET customer_id = ? WHERE customer_id = ?", (keep_id, mid))
@@ -1084,7 +1325,8 @@ class Database:
             conn.execute(
                 """
                 UPDATE customers SET
-                    gstin = ?, company = ?, contact = ?, email = ?, address = ?, state = ?, updated_at = ?
+                    gstin = ?, company = ?, contact = ?, email = ?,
+                    booker_contact = ?, booker_email = ?, address = ?, state = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -1092,6 +1334,8 @@ class Database:
                     merged.get("company", ""),
                     merged.get("contact", ""),
                     merged.get("email", ""),
+                    merged.get("booker_contact", ""),
+                    merged.get("booker_email", ""),
                     merged.get("address", ""),
                     merged.get("state", ""),
                     now,
@@ -1119,6 +1363,8 @@ class Database:
         guest_address: str,
         guest_state: str,
         now: str,
+        booker_contact: str = "",
+        booker_email: str = "",
     ) -> int | None:
         name = guest_name.strip()
         if not name:
@@ -1130,6 +1376,8 @@ class Database:
         email = guest_email.strip()
         address = guest_address.strip()
         state = guest_state.strip()
+        b_contact = booker_contact.strip()
+        b_email = booker_email.strip()
 
         if customer_id is not None:
             existing = conn.execute(
@@ -1143,12 +1391,14 @@ class Database:
                         company = COALESCE(NULLIF(?, ''), company),
                         contact = COALESCE(NULLIF(?, ''), contact),
                         email = COALESCE(NULLIF(?, ''), email),
+                        booker_contact = COALESCE(NULLIF(?, ''), booker_contact),
+                        booker_email = COALESCE(NULLIF(?, ''), booker_email),
                         address = COALESCE(NULLIF(?, ''), address),
                         state = COALESCE(NULLIF(?, ''), state),
                         updated_at = ?
                     WHERE id = ?
                     """,
-                    (gstin, company, contact, email, address, state, now, customer_id),
+                    (gstin, company, contact, email, b_contact, b_email, address, state, now, customer_id),
                 )
                 return customer_id
 
@@ -1172,21 +1422,25 @@ class Database:
                     company = COALESCE(NULLIF(?, ''), company),
                     contact = COALESCE(NULLIF(?, ''), contact),
                     email = COALESCE(NULLIF(?, ''), email),
+                    booker_contact = COALESCE(NULLIF(?, ''), booker_contact),
+                    booker_email = COALESCE(NULLIF(?, ''), booker_email),
                     address = COALESCE(NULLIF(?, ''), address),
                     state = COALESCE(NULLIF(?, ''), state),
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (gstin, company, contact, email, address, state, now, cid),
+                (gstin, company, contact, email, b_contact, b_email, address, state, now, cid),
             )
             return cid
 
         cur = conn.execute(
             """
-            INSERT INTO customers (name, gstin, company, contact, email, address, state, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO customers (
+                name, gstin, company, contact, email, booker_contact, booker_email,
+                address, state, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (name, gstin, company, contact, email, address, state, now, now),
+            (name, gstin, company, contact, email, b_contact, b_email, address, state, now, now),
         )
         return int(cur.lastrowid)
 
@@ -1284,6 +1538,8 @@ class Database:
                     "payment_order": idx,
                     "payment_date": str(pay.get("payment_date", date.today().strftime("%Y-%m-%d"))).strip(),
                     "payment_type": str(pay.get("payment_type", "Cash")).strip() or "Cash",
+                    "reference": str(pay.get("reference", "")).strip(),
+                    "is_advance": 1 if pay.get("is_advance") else 0,
                     "amount": amt,
                 }
             )
@@ -1323,6 +1579,8 @@ class Database:
                 guest_address=str(bill_data.get("guest_address", "")),
                 guest_state=str(bill_data.get("guest_state", "")),
                 now=now,
+                booker_contact=str(bill_data.get("booker_contact", "")),
+                booker_email=str(bill_data.get("booker_email", "")),
             )
 
             bill_date = raw_bill_date
@@ -1347,6 +1605,8 @@ class Database:
                 str(bill_data.get("guest_email", "")).strip(),
                 str(bill_data.get("guest_address", "")).strip(),
                 str(bill_data.get("guest_state", "")).strip(),
+                str(bill_data.get("booker_contact", "")).strip(),
+                str(bill_data.get("booker_email", "")).strip(),
                 str(bill_data.get("booking_source", "")).strip(),
                 str(bill_data.get("advance_note", "")).strip(),
                 str(bill_data.get("arrival_date", bill_date)).strip(),
@@ -1379,14 +1639,15 @@ class Database:
                     INSERT INTO bills (
                         invoice_no, register_no, bill_date, customer_id,
                         guest_name, guest_gstin, guest_company, guest_contact, guest_email,
-                        guest_address, guest_state, booking_source, advance_note,
+                        guest_address, guest_state, booker_contact, booker_email,
+                        booking_source, advance_note,
                         arrival_date, departure_date, total_persons, meal_plan, notes,
                         gst_enabled, cgst_rate, sgst_rate,
                         discount_type, discount_value, discount_amount, round_off,
                         cancellation_charge, cancellation_note,
                         total_before_tax, total_cgst, total_sgst, gst_amount, grand_total,
                         total_paid, balance_due, status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (*params, now, now),
                 )
@@ -1415,7 +1676,8 @@ class Database:
                     UPDATE bills SET
                         invoice_no = ?, register_no = ?, bill_date = ?, customer_id = ?,
                         guest_name = ?, guest_gstin = ?, guest_company = ?, guest_contact = ?, guest_email = ?,
-                        guest_address = ?, guest_state = ?, booking_source = ?, advance_note = ?,
+                        guest_address = ?, guest_state = ?, booker_contact = ?, booker_email = ?,
+                        booking_source = ?, advance_note = ?,
                         arrival_date = ?, departure_date = ?, total_persons = ?, meal_plan = ?, notes = ?,
                         gst_enabled = ?, cgst_rate = ?, sgst_rate = ?,
                         discount_type = ?, discount_value = ?, discount_amount = ?, round_off = ?,
@@ -1490,14 +1752,16 @@ class Database:
                 conn.execute(
                     """
                     INSERT INTO bill_payments (
-                        bill_id, payment_order, payment_date, payment_type, amount
-                    ) VALUES (?, ?, ?, ?, ?)
+                        bill_id, payment_order, payment_date, payment_type, reference, is_advance, amount
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         saved_id,
                         pay["payment_order"],
                         pay["payment_date"],
                         pay["payment_type"],
+                        pay["reference"],
+                        pay["is_advance"],
                         pay["amount"],
                     ),
                 )
@@ -1521,6 +1785,8 @@ class Database:
         payment_type: str,
         amount: float,
         actor_role: str = "Owner",
+        reference: str = "",
+        is_advance: bool = False,
     ) -> None:
         """Append a quick payment to an existing bill and recalculate paid/balance totals."""
         amt = max(0.0, round_money(amount))
@@ -1534,6 +1800,8 @@ class Database:
             {
                 "payment_date": payment_date.strip(),
                 "payment_type": payment_type.strip() or "Cash",
+                "reference": reference.strip(),
+                "is_advance": 1 if is_advance else 0,
                 "amount": amt,
             }
         )
@@ -1598,11 +1866,13 @@ class Database:
                 "LOWER(b.invoice_no) LIKE ? "
                 "OR LOWER(b.guest_name) LIKE ? "
                 "OR LOWER(b.guest_contact) LIKE ? "
+                "OR LOWER(b.booker_contact) LIKE ? "
                 "OR LOWER(b.guest_company) LIKE ? "
+                "OR LOWER(b.guest_gstin) LIKE ? "
                 "OR LOWER(b.register_no) LIKE ?"
                 ")"
             )
-            params.extend([like, like, like, like, like])
+            params.extend([like, like, like, like, like, like, like])
 
         if date_from:
             clauses.append(f"{col_date} >= ?")

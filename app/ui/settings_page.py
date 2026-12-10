@@ -43,7 +43,7 @@ class SettingsPage(QtWidgets.QWidget):
     def set_actor_role(self, role: str) -> None:
         self._actor_role = role or "Owner"
         is_owner = self._actor_role == "Owner"
-        for w in (self.save_btn, self.wizard_btn, self.sample_btn, self.import_btn):
+        for w in (self.save_btn, self.wizard_btn, self.sample_btn, self.import_btn, self.import_profile_btn):
             w.setEnabled(is_owner)
 
     def _build_ui(self) -> None:
@@ -199,6 +199,10 @@ class SettingsPage(QtWidgets.QWidget):
         self.extra_bed_rate_spin.setDecimals(2)
         self.extra_bed_rate_spin.setPrefix("₹ ")
 
+        self.extra_bed_mode_combo = NoWheelComboBox(self)
+        self.extra_bed_mode_combo.addItem("Per Night (Qty × Nights × Rate)", 1)
+        self.extra_bed_mode_combo.addItem("Per Stay (Qty × Rate)", 0)
+
         self.round_off_chk = QtWidgets.QCheckBox("Auto Round-Off Grand Total to Nearest Rupee", self)
         self.fy_numbering_chk = QtWidgets.QCheckBox(
             "Financial-Year Invoice Numbering (prefix e.g. 2026-27/ and auto-reset every 1 April)",
@@ -231,10 +235,12 @@ class SettingsPage(QtWidgets.QWidget):
         tax_grid.addWidget(QtWidgets.QLabel("Default Check-Out Time"), 3, 4)
         tax_grid.addWidget(self.checkout_time_edit, 3, 5)
 
-        tax_grid.addWidget(QtWidgets.QLabel("Extra Bed Rate / Night"), 4, 0)
+        tax_grid.addWidget(QtWidgets.QLabel("Extra Bed Rate"), 4, 0)
         tax_grid.addWidget(self.extra_bed_rate_spin, 4, 1)
-        tax_grid.addWidget(self.round_off_chk, 4, 2, 1, 4)
-        tax_grid.addWidget(self.fy_numbering_chk, 5, 0, 1, 6)
+        tax_grid.addWidget(QtWidgets.QLabel("Extra Bed Basis"), 4, 2)
+        tax_grid.addWidget(self.extra_bed_mode_combo, 4, 3, 1, 3)
+        tax_grid.addWidget(self.round_off_chk, 5, 0, 1, 3)
+        tax_grid.addWidget(self.fy_numbering_chk, 5, 3, 1, 3)
 
         tax_card.main_layout.addLayout(tax_grid)
         layout.addWidget(tax_card)
@@ -342,6 +348,44 @@ class SettingsPage(QtWidgets.QWidget):
         masters_row.addWidget(meal_card, 2)
         layout.addLayout(masters_row)
 
+        # 3B. Seasonal Tariffs (Optional Date-Range Rates)
+        seasons_card = SectionCard("Seasonal Tariffs (Date-Range Room Rates)", content)
+        seasons_bar = QtWidgets.QHBoxLayout()
+        add_season_btn = QtWidgets.QPushButton("+ Add Season Rate", self)
+        add_season_btn.clicked.connect(
+            lambda: self._add_season_row(
+                "Peak Season",
+                self._first_room_type_name(),
+                datetime.now().strftime("%Y-12-20"),
+                datetime.now().strftime("%Y-12-31"),
+                0.0,
+            )
+        )
+        del_season_btn = QtWidgets.QPushButton("Remove Selected", self)
+        del_season_btn.setProperty("variant", "danger")
+        del_season_btn.clicked.connect(self._remove_selected_season)
+        seasons_hint = QtWidgets.QLabel(
+            "New room rows look up arrival date rates here; stays crossing seasons split automatically into separate lines.",
+            self,
+        )
+        seasons_hint.setProperty("mutedLabel", True)
+        seasons_bar.addWidget(add_season_btn)
+        seasons_bar.addWidget(del_season_btn)
+        seasons_bar.addWidget(seasons_hint, 1)
+        seasons_card.main_layout.addLayout(seasons_bar)
+
+        self.seasons_table = QtWidgets.QTableWidget(0, 5, self)
+        self.seasons_table.setHorizontalHeaderLabels(
+            ["Season Name", "Room Type (* = All)", "Start Date (YYYY-MM-DD)", "End Date (YYYY-MM-DD)", "Nightly Rate (₹)"]
+        )
+        self.seasons_table.verticalHeader().setVisible(False)
+        self.seasons_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.seasons_table.setMinimumHeight(125)
+        shdr = self.seasons_table.horizontalHeader()
+        shdr.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+        seasons_card.main_layout.addWidget(self.seasons_table)
+        layout.addWidget(seasons_card)
+
         # 4. PDF Layout, Signature / Stamp, UPI QR & Footer
         pdf_card = SectionCard("PDF Voucher Layout, Signature, UPI QR & Footer", content)
         pdf_split = QtWidgets.QHBoxLayout()
@@ -410,8 +454,8 @@ class SettingsPage(QtWidgets.QWidget):
         terms_card.main_layout.addLayout(tm_row)
 
         terms_hint = QtWidgets.QLabel(
-            "Markup supported: lines ending with ':' or wrapped in **...** render as bold headings; "
-            "lines starting with '- ' or '• ' render as bullets; **bold** works inline.",
+            "Markup: ':' or **...** = bold headings, '- '/'• ' = bullets, **bold** inline. "
+            "Placeholders supported: {gst_note}, {hotel_name}, {checkin_time}, {checkout_time}.",
             self,
         )
         terms_hint.setWordWrap(True)
@@ -492,6 +536,19 @@ class SettingsPage(QtWidgets.QWidget):
         backup_btns.addWidget(open_dir_btn)
         backup_btns.addStretch(1)
         backup_card.main_layout.addLayout(backup_btns)
+
+        reseller_btns = QtWidgets.QHBoxLayout()
+        export_prof_btn = QtWidgets.QPushButton("Export Setup Profile (.json)...", self)
+        export_prof_btn.clicked.connect(self._on_export_settings_profile)
+        self.import_profile_btn = QtWidgets.QPushButton("Import Setup Profile (.json)...", self)
+        self.import_profile_btn.clicked.connect(self._on_import_settings_profile)
+        diag_zip_btn = QtWidgets.QPushButton("Export Diagnostics (.zip)...", self)
+        diag_zip_btn.clicked.connect(self._on_export_diagnostics)
+        reseller_btns.addWidget(export_prof_btn)
+        reseller_btns.addWidget(self.import_profile_btn)
+        reseller_btns.addWidget(diag_zip_btn)
+        reseller_btns.addStretch(1)
+        backup_card.main_layout.addLayout(reseller_btns)
         layout.addWidget(backup_card)
 
         scroll.setWidget(content)
@@ -622,6 +679,35 @@ class SettingsPage(QtWidgets.QWidget):
         for r in rows:
             self.meal_plans_table.removeRow(r)
 
+    def _first_room_type_name(self) -> str:
+        if self.room_types_table.rowCount() > 0:
+            item = self.room_types_table.item(0, 0)
+            if item and item.text().strip():
+                return item.text().strip()
+        return "*"
+
+    def _add_season_row(
+        self, season_name: str, room_type: str, start_d: str, end_d: str, rate: float
+    ) -> None:
+        row = self.seasons_table.rowCount()
+        self.seasons_table.insertRow(row)
+        self.seasons_table.setItem(row, 0, QtWidgets.QTableWidgetItem(season_name))
+        self.seasons_table.setItem(row, 1, QtWidgets.QTableWidgetItem(room_type))
+        self.seasons_table.setItem(row, 2, QtWidgets.QTableWidgetItem(start_d))
+        self.seasons_table.setItem(row, 3, QtWidgets.QTableWidgetItem(end_d))
+        r_spin = NoWheelDoubleSpinBox(self)
+        r_spin.setRange(0.0, 9_999_999.99)
+        r_spin.setDecimals(2)
+        r_spin.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
+        r_spin.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
+        r_spin.setValue(float(rate))
+        self.seasons_table.setCellWidget(row, 4, r_spin)
+
+    def _remove_selected_season(self) -> None:
+        rows = sorted({idx.row() for idx in self.seasons_table.selectedIndexes()}, reverse=True)
+        for r in rows:
+            self.seasons_table.removeRow(r)
+
     def _add_slab_row(self, min_r: float, max_r: float, gst_pct: float) -> None:
         row = self.slabs_table.rowCount()
         self.slabs_table.insertRow(row)
@@ -721,6 +807,8 @@ class SettingsPage(QtWidgets.QWidget):
         self.checkout_time_edit.setTime(QtCore.QTime(co_h, co_m))
 
         self.extra_bed_rate_spin.setValue(float(s.get("extra_bed_rate", 0.0)))
+        eb_mode = 1 if s.get("extra_bed_per_night", 1) else 0
+        self.extra_bed_mode_combo.setCurrentIndex(max(0, self.extra_bed_mode_combo.findData(eb_mode)))
         self.round_off_chk.setChecked(bool(s.get("round_off_enabled", 0)))
         self.use_slabs_chk.setChecked(bool(s.get("use_tariff_slabs", 0)))
 
@@ -763,6 +851,16 @@ class SettingsPage(QtWidgets.QWidget):
         self.meal_plans_table.setRowCount(0)
         for mp in self.db.list_meal_plans():
             self._add_meal_plan_row(mp["name"])
+
+        self.seasons_table.setRowCount(0)
+        for st in self.db.list_seasonal_tariffs():
+            self._add_season_row(
+                st["season_name"],
+                st["room_type"],
+                st["start_date"],
+                st["end_date"],
+                float(st["nightly_rate"]),
+            )
 
         self._refresh_backup_info()
 
@@ -880,6 +978,7 @@ class SettingsPage(QtWidgets.QWidget):
             "upi_payee_name": self.upi_payee_edit.text().strip(),
             "setup_completed": 1,
             "extra_bed_rate": self.extra_bed_rate_spin.value(),
+            "extra_bed_per_night": self.extra_bed_mode_combo.currentData(),
             "round_off_enabled": 1 if self.round_off_chk.isChecked() else 0,
             "use_tariff_slabs": 1 if self.use_slabs_chk.isChecked() else 0,
             "gst_slabs": slabs_out,
@@ -915,12 +1014,32 @@ class SettingsPage(QtWidgets.QWidget):
             if item and item.text().strip():
                 meal_plans.append(item.text().strip())
 
+        seasonal_items: list[dict[str, Any]] = []
+        for r in range(self.seasons_table.rowCount()):
+            sn = self.seasons_table.item(r, 0).text().strip() if self.seasons_table.item(r, 0) else ""
+            rt = self.seasons_table.item(r, 1).text().strip() if self.seasons_table.item(r, 1) else ""
+            sd = self.seasons_table.item(r, 2).text().strip() if self.seasons_table.item(r, 2) else ""
+            ed_t = self.seasons_table.item(r, 3).text().strip() if self.seasons_table.item(r, 3) else ""
+            rw = self.seasons_table.cellWidget(r, 4)
+            rate_v = rw.value() if isinstance(rw, QtWidgets.QDoubleSpinBox) else 0.0
+            if rt and sd and ed_t:
+                seasonal_items.append(
+                    {
+                        "season_name": sn or "Season",
+                        "room_type": rt,
+                        "start_date": sd,
+                        "end_date": ed_t,
+                        "nightly_rate": rate_v,
+                    }
+                )
+
         self.db.save_settings(settings_payload, actor_role=self._actor_role)
         self.db.replace_room_types(room_types)
         self.db.replace_meal_plans(meal_plans)
+        self.db.replace_seasonal_tariffs(seasonal_items)
         self.refresh()
         self.settings_saved.emit()
-        show_info(self, "Settings Saved", "Hotel settings, room types, and meal plans have been updated.")
+        show_info(self, "Settings Saved", "Hotel settings, room types, meal plans, and seasonal tariffs have been updated.")
 
     def _on_backup_now(self) -> None:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -977,3 +1096,52 @@ class SettingsPage(QtWidgets.QWidget):
         self.refresh()
         self.database_restored.emit()
         show_info(self, "Backup Imported", "Database restored successfully.")
+
+    def _on_export_settings_profile(self) -> None:
+        dest, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export Hotel Setup Profile",
+            f"hotel_setup_profile_{datetime.now().strftime('%Y%m%d')}.json",
+            "JSON Profile (*.json)",
+        )
+        if not dest:
+            return
+        if not dest.lower().endswith(".json"):
+            dest += ".json"
+        self.db.export_settings_profile(Path(dest))
+        show_info(self, "Profile Exported", f"Setup profile saved to:\n{dest}")
+
+    def _on_import_settings_profile(self) -> None:
+        if self._actor_role != "Owner":
+            show_error(self, "Permission Denied", "Only Owner PIN can import setup profiles.")
+            return
+        src, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Import Hotel Setup Profile",
+            "",
+            "JSON Profile (*.json)",
+        )
+        if not src:
+            return
+        try:
+            self.db.import_settings_profile(Path(src), actor_role=self._actor_role)
+        except Exception as exc:
+            show_error(self, "Profile Import Failed", str(exc))
+            return
+        self.refresh()
+        self.settings_saved.emit()
+        show_info(self, "Profile Imported", "Hotel setup profile applied successfully.")
+
+    def _on_export_diagnostics(self) -> None:
+        dest, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export Support Diagnostics",
+            f"hotelbilling_diagnostics_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip",
+            "ZIP Archive (*.zip)",
+        )
+        if not dest:
+            return
+        if not dest.lower().endswith(".zip"):
+            dest += ".zip"
+        self.db.export_diagnostics_zip(Path(dest))
+        show_info(self, "Diagnostics Exported", f"Diagnostics ZIP saved to:\n{dest}")

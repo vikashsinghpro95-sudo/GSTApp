@@ -187,3 +187,60 @@ def test_decimal_multiline_gst_rounding_and_fy_helpers() -> None:
     assert get_financial_year_label(date(2026, 4, 1)) == "2026-27/"
     assert get_financial_year_range(date(2026, 3, 31)) == ("2025-04-01", "2026-03-31")
     assert get_financial_year_range(date(2026, 4, 1)) == ("2026-04-01", "2027-03-31")
+
+
+def test_extra_bed_basis_terms_placeholders_and_seasonal_split() -> None:
+    from app.utils import (
+        calculate_extra_bed_amount,
+        format_terms_text,
+        lookup_seasonal_rate,
+        split_stay_by_seasons,
+    )
+
+    assert calculate_extra_bed_amount(2, 3, 500.0, per_night=True) == 3000.0
+    assert calculate_extra_bed_amount(2, 3, 500.0, per_night=False) == 1000.0
+
+    terms_tpl = "Hotel: {hotel_name}\n{gst_note}\nCheck-in {checkin_time} / {unknown_token}"
+    res_on = format_terms_text(
+        terms_tpl,
+        {
+            "hotel_name": "Desert Camp",
+            "gst_enabled": 1,
+            "cgst_rate": 6.0,
+            "sgst_rate": 6.0,
+            "default_checkin_time": "02:00 PM",
+        },
+    )
+    assert "Hotel: Desert Camp" in res_on
+    assert "GST @ 12% (CGST 6% + SGST 6%)" in res_on
+    assert "Check-in 02:00 PM / {unknown_token}" in res_on
+
+    res_off = format_terms_text("{gst_note}", {"gst_enabled": 0})
+    assert "No GST charged" in res_off
+
+    seasons = [
+        {
+            "season_name": "Peak Xmas",
+            "room_type": "Swiss Tent",
+            "start_date": "2026-12-20",
+            "end_date": "2026-12-31",
+            "nightly_rate": 8000.0,
+        }
+    ]
+    assert lookup_seasonal_rate("Swiss Tent", "2026-12-18", seasons, 5000.0) == 5000.0
+    assert lookup_seasonal_rate("Swiss Tent", "2026-12-22", seasons, 5000.0) == 8000.0
+
+    # Stay from 2026-12-18 to 2026-12-22 spans 2 regular nights (5000) + 2 peak nights (8000)
+    segs = split_stay_by_seasons(
+        "Swiss Tent",
+        "9963",
+        "2026-12-18 12:00",
+        "2026-12-22 10:00",
+        seasons,
+        default_rate=5000.0,
+    )
+    assert len(segs) == 2
+    assert segs[0]["days"] == 2.0 and segs[0]["rate"] == 5000.0
+    assert segs[0]["checkin_datetime"] == "2026-12-18 12:00"
+    assert segs[1]["days"] == 2.0 and segs[1]["rate"] == 8000.0
+    assert segs[1]["checkout_datetime"] == "2026-12-22 10:00"

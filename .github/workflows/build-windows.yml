@@ -40,11 +40,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: Run automated tests
+      - name: Run automated tests & smoke test
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
           pytest -v
+          python main.py --smoke-test
+          ruff check --select F811,F821 app main.py tests
 
   build-windows:
     needs: test
@@ -72,28 +74,46 @@ jobs:
             python -c "from pathlib import Path; from PIL import Image; Path('assets').mkdir(exist_ok=True); img = Image.new('RGBA', (256, 256), (30, 58, 95, 255)); img.save('assets/icon.ico', format='ICO')"
           }
 
-      - name: Build Windows --onedir bundle with PyInstaller
+      - name: Build Windows onefile EXE with PyInstaller
         shell: cmd
         run: |
-          pyinstaller --noconfirm --clean --onedir --windowed --name HotelBilling ^
+          pyinstaller --noconfirm --clean --onefile --windowed --name HotelBilling ^
             --icon assets\icon.ico ^
             --version-file installer\version_info.txt ^
             --add-data "assets;assets" ^
             --hidden-import PySide6.QtPdf ^
             --hidden-import PySide6.QtPrintSupport ^
             --hidden-import PySide6.QtCharts ^
+            --hidden-import qrcode ^
             --collect-all reportlab ^
             main.py
 
-      - name: Create portable zip archive
+      - name: Run built EXE smoke test & generate SHA256
         shell: pwsh
         run: |
-          if (-not (Test-Path "dist\HotelBilling\HotelBilling.exe")) { exit 1 }
-          Compress-Archive -Path "dist\HotelBilling\*" -DestinationPath "dist\HotelBilling-Windows-Portable.zip" -Force
+          if (-not (Test-Path "dist\HotelBilling.exe")) { exit 1 }
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $proc = Start-Process -FilePath "dist\HotelBilling.exe" -ArgumentList "--smoke-test" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Built HotelBilling.exe --smoke-test failed with exit code $($proc.ExitCode)"
+          }
+          $hash = (Get-FileHash "dist\HotelBilling.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  HotelBilling.exe" | Out-File -FilePath "dist\HotelBilling.exe.sha256" -Encoding ascii
 
-      - name: Ensure Inno Setup is installed and compile installer
+      - name: Build optional Inno Setup installer
         shell: pwsh
         run: |
+          pyinstaller --noconfirm --clean --onedir --windowed --name HotelBilling ^
+            --distpath dist_onedir ^
+            --icon assets\icon.ico ^
+            --version-file installer\version_info.txt ^
+            --add-data "assets;assets" ^
+            --hidden-import PySide6.QtPdf ^
+            --hidden-import PySide6.QtPrintSupport ^
+            --hidden-import PySide6.QtCharts ^
+            --hidden-import qrcode ^
+            --collect-all reportlab ^
+            main.py
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue
           if (-not $iscc) {
             $defaultPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -107,15 +127,20 @@ jobs:
             $iscc = $iscc.Source
           }
           & "$iscc" "installer\HotelBilling.iss"
-          Get-ChildItem "dist\installer"
+          Get-ChildItem "dist\installer\*.exe" | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)" | Out-File -FilePath "$($_.FullName).sha256" -Encoding ascii
+          }
 
-      - name: Upload Windows Portable Zip & Installer artifacts
+      - name: Upload Windows EXE, Installer & SHA256 artifacts
         uses: actions/upload-artifact@v4
         with:
           name: HotelBilling-Windows-Build
           path: |
-            dist/HotelBilling-Windows-Portable.zip
+            dist/HotelBilling.exe
+            dist/HotelBilling.exe.sha256
             dist/installer/*.exe
+            dist/installer/*.sha256
           retention-days: 30
 
       - name: Create GitHub Release for v* tags
@@ -124,5 +149,7 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/HotelBilling-Windows-Portable.zip
+            dist/HotelBilling.exe
+            dist/HotelBilling.exe.sha256
             dist/installer/*.exe
+            dist/installer/*.sha256

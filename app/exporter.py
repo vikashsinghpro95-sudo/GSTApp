@@ -494,7 +494,17 @@ def export_reports_to_excel(
     return dest
 
 
-CUSTOMER_HEADERS = ["Name", "Company", "GSTIN", "Contact", "Email", "Address", "State"]
+CUSTOMER_HEADERS = [
+    "Name",
+    "Company",
+    "GSTIN",
+    "Contact",
+    "Email",
+    "Booker Contact",
+    "Booker Email",
+    "Address",
+    "State",
+]
 
 
 def export_customers_to_csv(customers: list[dict[str, Any]], dest_path: Path | str) -> Path:
@@ -511,6 +521,8 @@ def export_customers_to_csv(customers: list[dict[str, Any]], dest_path: Path | s
                     c.get("gstin", ""),
                     c.get("contact", ""),
                     c.get("email", ""),
+                    c.get("booker_contact", ""),
+                    c.get("booker_email", ""),
                     c.get("address", ""),
                     c.get("state", ""),
                 ]
@@ -537,6 +549,8 @@ def export_customers_to_excel(customers: list[dict[str, Any]], dest_path: Path |
                 c.get("gstin", ""),
                 c.get("contact", ""),
                 c.get("email", ""),
+                c.get("booker_contact", ""),
+                c.get("booker_email", ""),
                 c.get("address", ""),
                 c.get("state", ""),
             ]
@@ -573,9 +587,11 @@ def parse_customers_import_file(source_path: Path | str) -> list[dict[str, str]]
     aliases = {
         "name": ("name", "guest name", "customer name"),
         "company": ("company", "organization"),
-        "gstin": ("gstin", "guest gstin", "gst"),
-        "contact": ("contact", "phone", "mobile"),
-        "email": ("email", "e-mail"),
+        "gstin": ("gstin", "guest gstin", "gst", "company gstin"),
+        "contact": ("contact", "phone", "mobile", "guest contact"),
+        "email": ("email", "e-mail", "guest email"),
+        "booker_contact": ("booker contact", "agent phone", "booker phone"),
+        "booker_email": ("booker email", "agent email"),
         "address": ("address",),
         "state": ("state",),
     }
@@ -606,6 +622,8 @@ def parse_customers_import_file(source_path: Path | str) -> list[dict[str, str]]
                 "gstin": _val("gstin").upper(),
                 "contact": _val("contact"),
                 "email": _val("email"),
+                "booker_contact": _val("booker_contact"),
+                "booker_email": _val("booker_email"),
                 "address": _val("address"),
                 "state": _val("state"),
             }

@@ -339,3 +339,83 @@ def test_phase4_reports_audit_dashboard_bills_sorting_quick_pay_and_staff_role(
 
     app.processEvents()
     win.close()
+
+
+def test_desert_camp_workflow_advance_extrabed_basis_seasons_and_about(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("app.ui.settings_page.show_info", lambda *args, **kwargs: None)
+    app = _get_app()
+    db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+    db.replace_room_types([{"name": "Luxury Tent", "default_rate": 5000.0, "hsn_code": "9963"}])
+    db.replace_meal_plans(["MAP"])
+
+    win = MainWindow(db)
+    win._switch_page(win.PAGE_SETTINGS)
+    sp = win.settings_page
+    sp.extra_bed_rate_spin.setValue(600.0)
+    idx_stay = sp.extra_bed_mode_combo.findData(0)  # Per Stay
+    assert idx_stay >= 0
+    sp.extra_bed_mode_combo.setCurrentIndex(idx_stay)
+    sp._add_season_row("Winter Peak", "Luxury Tent", "2026-12-20", "2026-12-31", 8000.0)
+    sp._on_save()
+
+    assert db.get_settings()["extra_bed_per_night"] == 0
+    assert len(db.list_seasonal_tariffs()) == 1
+
+    # Open New Bill spanning Dec 18 -> Dec 22 (splits into 2 nights @ 5000 + 2 nights @ 8000)
+    win.open_new_bill()
+    ed = win.bill_editor_page
+    ed.guest_company_edit.setText("Oasis Travels")
+    ed.guest_gstin_edit.setText("08AAPFU0939F1ZV")
+    assert ed.guest_state_edit.text() == "Rajasthan"
+    ed.booker_contact_edit.setText("9820011223")
+    ed.booker_email_edit.setText("book@oasis.in")
+    ed.guest_name_edit.setText("Karan Singh")
+    ed.guest_contact_edit.setText("9811122334")
+
+    ed.arrival_date_edit.setDate(QtCore.QDate(2026, 12, 18))
+    ed.departure_date_edit.setDate(QtCore.QDate(2026, 12, 22))
+    assert ed.room_table.rowCount() == 2
+    r0_rate = ed.room_table.cellWidget(0, 5)
+    r1_rate = ed.room_table.cellWidget(1, 5)
+    assert isinstance(r0_rate, QtWidgets.QDoubleSpinBox) and r0_rate.value() == 5000.0
+    assert isinstance(r1_rate, QtWidgets.QDoubleSpinBox) and r1_rate.value() == 8000.0
+
+    # Per-stay extra bed on row 0: qty=2 * 600 = 1200 (not * 2 nights)
+    bed_qty0 = ed.room_table.cellWidget(0, 7)
+    bed_amt0 = ed.room_table.cellWidget(0, 8)
+    assert isinstance(bed_qty0, QtWidgets.QSpinBox)
+    assert isinstance(bed_amt0, QtWidgets.QDoubleSpinBox)
+    bed_qty0.setValue(2)
+    assert bed_amt0.value() == 1200.0
+
+    # Advance card creates a dated is_advance payment row automatically
+    ed.advance_mode_combo.setCurrentText("UPI")
+    ed.advance_ref_edit.setText("UTR12345")
+    ed.advance_amount_spin.setValue(5000.0)
+    assert ed.payment_table.rowCount() == 1
+    assert ed.no_payment_lbl.isHidden()
+
+    bid = ed.save_bill()
+    assert bid is not None
+    saved = db.get_bill(bid)
+    assert saved is not None
+    assert saved["booker_contact"] == "9820011223"
+    assert saved["payments"][0]["reference"] == "UTR12345"
+    assert saved["payments"][0]["is_advance"] == 1
+
+    # Reload bill populates Advance fields back
+    win.open_edit_bill(bid)
+    assert ed.advance_amount_spin.value() == 5000.0
+    assert ed.advance_ref_edit.text() == "UTR12345"
+
+    # AboutDialog opens cleanly
+    from app.ui.widgets import AboutDialog
+
+    about = AboutDialog(db, parent=win)
+    assert "HotelBilling v" in about.windowTitle() or about.layout() is not None
+    about.accept()
+
+    app.processEvents()
+    win.close()

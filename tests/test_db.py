@@ -432,7 +432,7 @@ def test_customer_gstin_search_merge_duplicates_and_services_discount(tmp_path: 
 def test_phase4_reports_audit_pin_fy_numbering_and_safety_backups(tmp_path: Path) -> None:
     from app.db import SCHEMA_VERSION, hash_pin, verify_pin
 
-    assert SCHEMA_VERSION == 6
+    assert SCHEMA_VERSION == 7
     sec_dir = tmp_path / "cloud_mirror"
     db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
 
@@ -557,3 +557,104 @@ def test_phase4_reports_audit_pin_fy_numbering_and_safety_backups(tmp_path: Path
     close_bk = db.perform_close_backup(keep_last=10)
     assert close_bk is not None and close_bk.exists()
     assert (sec_dir / close_bk.name).exists()
+
+
+def test_v7_booker_advance_ref_seasonal_profile_and_diagnostics(tmp_path: Path) -> None:
+    import json
+    import zipfile
+
+    db = Database(db_path=tmp_path / "data.db", backups_dir=tmp_path / "backups")
+    s = db.get_settings()
+    s["hotel_name"] = "Desert Inn Camp"
+    s["extra_bed_rate"] = 800.0
+    s["extra_bed_per_night"] = 0
+    s["pin_enabled"] = 1
+    s["owner_pin_hash"] = "pbkdf2_secret_should_not_leak"
+    db.save_settings(s, actor_role="Owner")
+    db.replace_room_types([{"name": "Luxury Tent", "default_rate": 5500.0, "hsn_code": "9963"}])
+    db.replace_meal_plans(["MAP (Breakfast + Dinner)"])
+    db.replace_seasonal_tariffs(
+        [
+            {
+                "season_name": "New Year Peak",
+                "room_type": "Luxury Tent",
+                "start_date": "2026-12-25",
+                "end_date": "2027-01-05",
+                "nightly_rate": 9500.0,
+            }
+        ]
+    )
+    assert db.get_settings()["extra_bed_per_night"] == 0
+    assert len(db.list_seasonal_tariffs()) == 1
+
+    # Save bill with Bill To booker contact/email + Advance payment reference
+    bid = db.save_bill(
+        {
+            "invoice_no": "037-00088",
+            "guest_name": "Arjun Rathore",
+            "guest_company": "Oasis Holidays",
+            "guest_gstin": "08AAPFU0939F1ZV",
+            "guest_state": "Rajasthan",
+            "guest_contact": "9811100001",
+            "booker_contact": "9822200002",
+            "booker_email": "ops@oasisholidays.in",
+            "arrival_date": "2026-12-25",
+            "departure_date": "2026-12-26",
+            "room_lines": [
+                {
+                    "room_type": "Luxury Tent",
+                    "hsn_code": "9963",
+                    "checkin_datetime": "2026-12-25 12:00",
+                    "checkout_datetime": "2026-12-26 10:00",
+                    "days": 1,
+                    "rate": 9500.0,
+                }
+            ],
+            "payments": [
+                {
+                    "payment_date": "2026-12-10",
+                    "payment_type": "UPI",
+                    "reference": "UTR998877",
+                    "is_advance": 1,
+                    "amount": 4000.0,
+                }
+            ],
+        }
+    )
+    loaded = db.get_bill(bid)
+    assert loaded is not None
+    assert loaded["booker_contact"] == "9822200002"
+    assert loaded["booker_email"] == "ops@oasisholidays.in"
+    assert loaded["payments"][0]["reference"] == "UTR998877"
+    assert loaded["payments"][0]["is_advance"] == 1
+    assert len(db.search_customers("9822200002")) == 1
+    assert len(db.list_bills(search="9822200002")) == 1
+
+    # Reseller Setup Profile Export & Import into a clean DB (preserves target DB PINs & has no bills)
+    prof_path = tmp_path / "desert_profile.json"
+    db.export_settings_profile(prof_path)
+    raw_prof = json.loads(prof_path.read_text(encoding="utf-8"))
+    assert "bills" not in raw_prof
+    assert "owner_pin_hash" not in raw_prof["settings"]
+
+    db_clone = Database(db_path=tmp_path / "clone.db", backups_dir=tmp_path / "clone_bk")
+    db_clone.import_settings_profile(prof_path)
+    assert db_clone.get_settings()["hotel_name"] == "Desert Inn Camp"
+    assert db_clone.get_settings()["extra_bed_per_night"] == 0
+    assert db_clone.list_room_types()[0]["name"] == "Luxury Tent"
+    assert len(db_clone.list_seasonal_tariffs()) == 1
+
+    # Diagnostics ZIP includes logs + sanitized settings without bills/customer names/PIN hashes
+    fake_logs = tmp_path / "logs"
+    fake_logs.mkdir()
+    (fake_logs / "app.log").write_text("2026-12-10 INFO Startup ok\n", encoding="utf-8")
+    diag_zip = tmp_path / "diag.zip"
+    db.export_diagnostics_zip(diag_zip, logs_dir=fake_logs)
+    with zipfile.ZipFile(str(diag_zip), "r") as zf:
+        names = set(zf.namelist())
+        assert "diagnostics_summary.txt" in names
+        assert "settings_sanitized.json" in names
+        assert "logs/app.log" in names
+        settings_json = zf.read("settings_sanitized.json").decode("utf-8")
+        assert "pbkdf2_secret_should_not_leak" not in settings_json
+        assert "Arjun Rathore" not in zf.read("diagnostics_summary.txt").decode("utf-8")

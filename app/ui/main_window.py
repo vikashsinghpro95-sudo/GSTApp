@@ -15,7 +15,7 @@ from app.ui.customers_page import CustomersPage
 from app.ui.dashboard_page import DashboardPage
 from app.ui.reports_page import ReportsPage
 from app.ui.settings_page import SettingsPage
-from app.ui.widgets import PinLoginDialog, confirm_action
+from app.ui.widgets import AboutDialog, PinLoginDialog, confirm_action
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -106,6 +106,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.switch_user_btn = QtWidgets.QPushButton("Switch User / Lock", sidebar)
         self.switch_user_btn.clicked.connect(self._on_switch_user)
         sb_layout.addWidget(self.switch_user_btn)
+
+        about_btn = QtWidgets.QPushButton("About & Diagnostics", sidebar)
+        about_btn.clicked.connect(self._on_about)
+        sb_layout.addWidget(about_btn)
 
         shortcut_hint = QtWidgets.QLabel(
             "Shortcuts:\nCtrl+N  New Bill\nCtrl+S  Save Bill\nCtrl+P  Print Bill", sidebar
@@ -246,6 +250,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted and dlg.authenticated_role:
             self.set_actor_role(dlg.authenticated_role)
             self.statusBar().showMessage(f"Switched active role to {self.actor_role}.", 4000)
+
+    def _on_about(self) -> None:
+        AboutDialog(self.db, parent=self).exec()
 
     def open_new_bill(self) -> None:
         if not self._confirm_discard_if_needed():

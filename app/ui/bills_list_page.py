@@ -85,9 +85,13 @@ class QuickPaymentDialog(QtWidgets.QDialog):
         self.amount_spin.setPrefix("₹ ")
         self.amount_spin.setValue(bal if bal > 0 else 100.0)
 
+        self.ref_edit = QtWidgets.QLineEdit(self)
+        self.ref_edit.setPlaceholderText("UTR / Reference (optional)")
+
         form.addRow("Payment Date", self.date_edit)
         form.addRow("Payment Mode", self.mode_combo)
         form.addRow("Amount", self.amount_spin)
+        form.addRow("Reference", self.ref_edit)
         lay.addLayout(form)
 
         btns = QtWidgets.QHBoxLayout()
@@ -107,6 +111,9 @@ class QuickPaymentDialog(QtWidgets.QDialog):
             self.mode_combo.currentText(),
             float(self.amount_spin.value()),
         )
+
+    def get_reference(self) -> str:
+        return self.ref_edit.text().strip()
 
 
 class BillsListPage(QtWidgets.QWidget):
@@ -534,6 +541,7 @@ class BillsListPage(QtWidgets.QWidget):
                 p_mode,
                 p_amt,
                 actor_role=self._actor_role,
+                reference=dlg.get_reference(),
             )
             self.refresh()
             self.bills_changed.emit()

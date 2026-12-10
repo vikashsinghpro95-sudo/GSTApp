@@ -358,3 +358,78 @@ class PinLoginDialog(QtWidgets.QDialog):
             return
         self.authenticated_role = role
         self.accept()
+
+
+class AboutDialog(QtWidgets.QDialog):
+    """About HotelBilling dialog showing app version, system paths, license notice, and diagnostics export."""
+
+    def __init__(self, db: Any, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.db = db
+        self.setWindowTitle("About HotelBilling")
+        self.setMinimumWidth(480)
+
+        import platform
+        import reportlab
+        from app import __version__
+        from app.paths import get_logs_dir
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(10)
+
+        title = QtWidgets.QLabel(f"HotelBilling v{__version__}", self)
+        title.setStyleSheet("font-size: 18px; font-weight: 700; color: #0F172A;")
+        sub = QtWidgets.QLabel(
+            "Hotel & Camp GST Booking Voucher Desktop Software",
+            self,
+        )
+        sub.setProperty("mutedLabel", True)
+        lay.addWidget(title)
+        lay.addWidget(sub)
+
+        info_lbl = QtWidgets.QLabel(
+            f"Python: {platform.python_version()}  |  PySide6: {QtCore.__version__}  |  ReportLab: {reportlab.__version__}\n"
+            f"Database: {db.db_path}\n"
+            f"Backups: {db.backups_dir}\n"
+            f"Logs: {get_logs_dir()}\n\n"
+            "Bundled Unicode Fonts: Noto Sans, Noto Sans Devanagari & Noto Sans Gujarati (SIL OFL 1.1).",
+            self,
+        )
+        info_lbl.setWordWrap(True)
+        info_lbl.setStyleSheet(
+            "background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 6px; padding: 10px; color: #334155;"
+        )
+        lay.addWidget(info_lbl)
+
+        btns = QtWidgets.QHBoxLayout()
+        diag_btn = QtWidgets.QPushButton("Export Diagnostics (.zip)...", self)
+        diag_btn.clicked.connect(self._on_export_diagnostics)
+        close_btn = QtWidgets.QPushButton("Close", self)
+        close_btn.setProperty("variant", "primary")
+        close_btn.clicked.connect(self.accept)
+        btns.addWidget(diag_btn)
+        btns.addStretch(1)
+        btns.addWidget(close_btn)
+        lay.addLayout(btns)
+
+    def _on_export_diagnostics(self) -> None:
+        from datetime import datetime
+        from pathlib import Path
+
+        dest, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export Support Diagnostics",
+            f"hotelbilling_diagnostics_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip",
+            "ZIP Archive (*.zip)",
+        )
+        if not dest:
+            return
+        if not dest.lower().endswith(".zip"):
+            dest += ".zip"
+        self.db.export_diagnostics_zip(Path(dest))
+        show_info(
+            self,
+            "Diagnostics Exported",
+            f"Support diagnostics ZIP (logs + sanitized settings, no guest bills) saved to:\n{dest}",
+        )

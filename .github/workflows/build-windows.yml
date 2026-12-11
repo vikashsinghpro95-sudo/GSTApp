@@ -43,7 +43,7 @@ jobs:
       - name: Run pytest
         env:
           QT_QPA_PLATFORM: offscreen
-        run: pytest -v
+        run: python -m pytest -v
 
       - name: Run smoke test
         env:

@@ -6,6 +6,7 @@ venv/
 env/
 build/
 dist/
+dist_onedir/
 *.spec
 .pytest_cache/
 *.db

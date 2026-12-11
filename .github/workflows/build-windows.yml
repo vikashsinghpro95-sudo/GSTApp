@@ -40,13 +40,18 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: Run automated tests & smoke test
+      - name: Run pytest
         env:
           QT_QPA_PLATFORM: offscreen
-        run: |
-          pytest -v
-          python main.py --smoke-test
-          ruff check --select F811,F821 app main.py tests
+        run: pytest -v
+
+      - name: Run smoke test
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python main.py --smoke-test
+
+      - name: Run ruff lint check
+        run: ruff check --select F811,F821 app main.py tests
 
   build-windows:
     needs: test
@@ -83,7 +88,6 @@ jobs:
             --add-data "assets;assets" ^
             --hidden-import PySide6.QtPdf ^
             --hidden-import PySide6.QtPrintSupport ^
-            --hidden-import PySide6.QtCharts ^
             --hidden-import qrcode ^
             --collect-all reportlab ^
             main.py
@@ -100,8 +104,8 @@ jobs:
           $hash = (Get-FileHash "dist\HotelBilling.exe" -Algorithm SHA256).Hash.ToLower()
           "$hash  HotelBilling.exe" | Out-File -FilePath "dist\HotelBilling.exe.sha256" -Encoding ascii
 
-      - name: Build optional Inno Setup installer
-        shell: pwsh
+      - name: Build Windows onedir bundle for installer
+        shell: cmd
         run: |
           pyinstaller --noconfirm --clean --onedir --windowed --name HotelBilling ^
             --distpath dist_onedir ^
@@ -110,10 +114,13 @@ jobs:
             --add-data "assets;assets" ^
             --hidden-import PySide6.QtPdf ^
             --hidden-import PySide6.QtPrintSupport ^
-            --hidden-import PySide6.QtCharts ^
             --hidden-import qrcode ^
             --collect-all reportlab ^
             main.py
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue
           if (-not $iscc) {
             $defaultPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -121,13 +128,17 @@ jobs:
               $iscc = $defaultPath
             } else {
               choco install innosetup -y --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
             }
           } else {
             $iscc = $iscc.Source
           }
           & "$iscc" "installer\HotelBilling.iss"
-          Get-ChildItem "dist\installer\*.exe" | ForEach-Object {
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installers = Get-ChildItem "dist\installer\*.exe" -ErrorAction SilentlyContinue
+          if (-not $installers) { throw "No installer EXE generated in dist\installer" }
+          $installers | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$h  $($_.Name)" | Out-File -FilePath "$($_.FullName).sha256" -Encoding ascii
           }

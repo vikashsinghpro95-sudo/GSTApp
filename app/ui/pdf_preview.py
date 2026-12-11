@@ -35,10 +35,14 @@ def print_pdf_file(
         return True
 
     doc = QtPdf.QPdfDocument(parent)
+    buf = QtCore.QBuffer(parent)
     try:
-        status = doc.load(str(pdf_path))
-        if status != QtPdf.QPdfDocument.Error.None_ or doc.pageCount() <= 0:
+        buf.setData(QtCore.QByteArray(pdf_path.read_bytes()))
+        buf.open(QtCore.QIODevice.OpenModeFlag.ReadOnly)
+        doc.load(buf)
+        if doc.error() != QtPdf.QPdfDocument.Error.None_ or doc.pageCount() <= 0:
             doc.close()
+            buf.close()
             QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(pdf_path)))
             return True
 
@@ -85,6 +89,10 @@ def print_pdf_file(
             doc.close()
         except Exception:
             pass
+        try:
+            buf.close()
+        except Exception:
+            pass
         if delete_after:
             _cleanup_file(pdf_path)
 
@@ -106,6 +114,7 @@ class PdfPreviewDialog(QtWidgets.QDialog):
         self._cleaned = False
         self._zoom = 1.25
         self._doc = QtPdf.QPdfDocument(self) if HAS_QT_PDF else None
+        self._pdf_buffer: QtCore.QBuffer | None = None
 
         self.setWindowTitle(f"Preview — {suggested_filename}")
         self.resize(860, 760)
@@ -171,6 +180,12 @@ class PdfPreviewDialog(QtWidgets.QDialog):
                 self._doc.close()
             except Exception:
                 pass
+        if self._pdf_buffer is not None:
+            try:
+                self._pdf_buffer.close()
+            except Exception:
+                pass
+            self._pdf_buffer = None
         if self._cleanup_temp and not self._cleaned:
             self._cleaned = True
             _cleanup_file(self.pdf_path)
@@ -191,8 +206,16 @@ class PdfPreviewDialog(QtWidgets.QDialog):
         if not self._doc:
             self.page_info_lbl.setText("Preview unavailable; use Save PDF or Print.")
             return
-        err = self._doc.load(str(self.pdf_path))
-        if err != QtPdf.QPdfDocument.Error.None_:
+        try:
+            pdf_bytes = self.pdf_path.read_bytes()
+        except OSError:
+            self.page_info_lbl.setText("Could not load PDF preview.")
+            return
+        self._pdf_buffer = QtCore.QBuffer(self)
+        self._pdf_buffer.setData(QtCore.QByteArray(pdf_bytes))
+        self._pdf_buffer.open(QtCore.QIODevice.OpenModeFlag.ReadOnly)
+        self._doc.load(self._pdf_buffer)
+        if self._doc.error() != QtPdf.QPdfDocument.Error.None_:
             self.page_info_lbl.setText("Could not load PDF preview.")
             return
         self._render_pages()
